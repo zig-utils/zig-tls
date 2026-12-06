@@ -684,6 +684,31 @@ test "TLS 1.3 with P-384 and Ed25519 certificates + X25519MLKEM768 + AES-256-GCM
     }
 }
 
+test "NonBlock TLS 1.3 ALPN negotiation follows RFC 7301 and preserves protocol slice" {
+    const testing = @import("std").testing;
+    const cli_alpn = [_]alpn.Protocol{ "h2", "http/1.1" };
+    const srv_alpn = [_]alpn.Protocol{ "http/1.1", "h2" };
+
+    var cli = nonblock.Client.init(.{
+        .host = "localhost",
+        .root_ca = .empty,
+        .insecure_skip_verify = true,
+        .alpn_protocols = &cli_alpn,
+        .named_groups = config.named_groups.post_quantum,
+    });
+    var srv = nonblock.Server.init(.{
+        .auth = null,
+        .alpn_protocols = &srv_alpn,
+        .enable_post_quantum = true,
+        .send_hello_retry_for_preferred_group = false,
+    });
+    try pumpNonblockHandshake(&cli, &srv);
+    try testing.expect(cli.done());
+    try testing.expect(srv.done());
+    try testing.expectEqualStrings("h2", cli.selectedAlpn().?);
+    try testing.expectEqualStrings("h2", srv.selectedAlpn().?);
+}
+
 test "nonblock handshake and connection" {
     const testing = @import("std").testing;
 

@@ -152,6 +152,7 @@ pub const Handshake = struct {
 
     server_name_buf: [256]u8 = undefined,
     server_name: []const u8 = &.{},
+    selected_alpn_buf: [256]u8 = undefined,
     selected_alpn: ?alpn.Protocol = null,
     client_alpn_storage: [16]alpn.Protocol = undefined,
     client_alpn_protocols: []const alpn.Protocol = &.{},
@@ -247,24 +248,7 @@ pub const Handshake = struct {
             }
         }
 
-        // SNI callback may override server certificate
-        if (opt.sni_callback) |cb| {
-            if (h.server_name.len > 0) {
-                if (cb(opt.sni_callback_ctx, h.server_name)) |cert_key| {
-                    opt.auth = cert_key;
-                    h.signature_scheme = cert_key.key.signature_scheme;
-                }
-            }
-        }
-
-        // ALPN negotiation
-        h.selected_alpn = alpn.negotiateWithCallback(
-            opt.alpn_callback,
-            opt.alpn_callback_ctx,
-            h.server_name,
-            h.client_alpn_protocols,
-            opt.alpn_protocols,
-        );
+        h.applySniAndAlpn(&opt);
 
         h.transcript.use(h.cipher_suite.hash());
 
@@ -363,9 +347,38 @@ pub const Handshake = struct {
         return ticket;
     }
 
-    fn clientFlight1(h: *Self, opt: Options) !void {
-        try h.readClientHello(opt, opt.effectiveNamedGroups());
-        if (h.tls_version == .tls_1_3) try h.readEarlyClientData(opt);
+    fn applySniAndAlpn(h: *Self, opt: *Options) void {
+        if (opt.sni_callback) |cb| {
+            if (h.server_name.len > 0) {
+                if (cb(opt.sni_callback_ctx, h.server_name)) |cert_key| {
+                    opt.auth = cert_key;
+                    h.signature_scheme = cert_key.key.signature_scheme;
+                }
+            }
+        }
+        const negotiated = alpn.negotiateWithCallback(
+            opt.alpn_callback,
+            opt.alpn_callback_ctx,
+            h.server_name,
+            h.client_alpn_protocols,
+            opt.alpn_protocols,
+        );
+        if (negotiated) |p| {
+            if (p.len > 0 and p.len <= h.selected_alpn_buf.len) {
+                @memcpy(h.selected_alpn_buf[0..p.len], p);
+                h.selected_alpn = h.selected_alpn_buf[0..p.len];
+            } else {
+                h.selected_alpn = null;
+            }
+        } else {
+            h.selected_alpn = null;
+        }
+    }
+
+    fn clientFlight1(h: *Self, opt: *Options) !void {
+        try h.readClientHello(opt.*, opt.effectiveNamedGroups());
+        h.applySniAndAlpn(opt);
+        if (h.tls_version == .tls_1_3) try h.readEarlyClientData(opt.*);
     }
 
     fn readEarlyClientData(h: *Self, opt: Options) !void {
@@ -796,22 +809,25 @@ pub const Handshake = struct {
                 }
             }.append;
 
-            var ee_body: [256]u8 = undefined;
+            var ee_body: [300]u8 = undefined;
             var ee_w = record.Writer.init(&ee_body);
+            const send_early_data = h.accept_early_data and h.psk_resumed and opt.max_early_data_size > 0;
             var ext_bytes: usize = 0;
-            if (h.selected_alpn) |p| ext_bytes += 4 + 1 + p.len;
-            if (h.accept_early_data) ext_bytes += 4 + 4;
+            if (h.selected_alpn) |p| ext_bytes += 4 + 2 + 1 + p.len;
+            if (send_early_data) ext_bytes += 4;
             try ee_w.int(u16, ext_bytes);
             if (h.selected_alpn) |p| {
+                // RFC 7301 §3.1: ALPN extension body is ProtocolNameList (u16 list_len + u8 name_len + name).
                 try ee_w.enumValue(proto.Extension.application_layer_protocol_negotiation);
+                try ee_w.int(u16, 2 + 1 + p.len);
                 try ee_w.int(u16, 1 + p.len);
                 try ee_w.byte(@intCast(p.len));
                 try ee_w.slice(p);
             }
-            if (h.accept_early_data and opt.max_early_data_size > 0) {
+            if (send_early_data) {
+                // RFC 8446 §4.2.10: early_data extension in EncryptedExtensions is empty (length 0).
                 try ee_w.enumValue(proto.Extension.early_data);
-                try ee_w.int(u16, 4);
-                try ee_w.int(u32, opt.max_early_data_size);
+                try ee_w.int(u16, 0);
             }
             var ee_msg: [300]u8 = undefined;
             var ee_hw = record.Writer.init(&ee_msg);
@@ -1503,7 +1519,7 @@ pub const NonBlock = struct {
 
         switch (self.state) {
             .init => {
-                try self.inner.clientFlight1(self.opt);
+                try self.inner.clientFlight1(&self.opt);
                 self.state.next();
             },
             .server_flight => {

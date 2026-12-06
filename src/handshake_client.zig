@@ -269,6 +269,7 @@ pub const Handshake = struct {
     max_server_record_len: usize = 0,
     max_server_cleartext_len: usize = 0,
     max_client_record_len: usize = 0,
+    selected_alpn_buf: [256]u8 = undefined,
     selected_alpn: ?alpn.Protocol = null,
     decrypt_buf: [max_ciphertext_record_len]u8 = undefined,
     got_hello_retry: bool = false,
@@ -1141,20 +1142,21 @@ pub const Handshake = struct {
     // Copy handshake parameters to opt.diagnostic
     fn parseEncryptedExtensions(h: *Self, d: *record.Decoder, length: u24) !void {
         const body = try d.slice(length);
-        if (body.len < 2) return;
+        if (body.len < 2) return error.TlsDecodeError;
         const ex_list_len = mem.readInt(u16, body[0..2], .big);
-        var idx: usize = 2;
         const ex_end = 2 + ex_list_len;
-        while (idx + 4 <= ex_end and idx < body.len) {
+        if (ex_end != body.len) return error.TlsDecodeError;
+        var idx: usize = 2;
+        while (idx < ex_end) {
+            if (idx + 4 > ex_end) return error.TlsDecodeError;
             const ext_type: proto.Extension = @fromBackingInt(@intCast(mem.readInt(u16, body[idx..][0..2], .big)));
             const ext_len = mem.readInt(u16, body[idx + 2 ..][0..2], .big);
             idx += 4;
-            if (idx + ext_len > body.len) return error.TlsDecodeError;
-            if (ext_type == .application_layer_protocol_negotiation and ext_len > 1) {
-                const plen = body[idx];
-                if (plen + 1 == ext_len) {
-                    h.selected_alpn = body[idx + 1 .. idx + 1 + plen];
-                }
+            if (idx + ext_len > ex_end) return error.TlsDecodeError;
+            if (ext_type == .application_layer_protocol_negotiation) {
+                const proto_name = try alpn.parseSelectedProtocol(body[idx .. idx + ext_len]);
+                // Copy out of h.decrypt_buf so subsequent decrypted records cannot overwrite it.
+                h.selected_alpn = try common.dupe(&h.selected_alpn_buf, proto_name);
             }
             idx += ext_len;
         }
