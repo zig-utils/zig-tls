@@ -21,6 +21,8 @@ const sha512_rsa_oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x
 const ecdsa_sha256_oid = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
 const ecdsa_sha384_oid = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03 };
 const ed25519_oid = [_]u8{ 0x2b, 0x65, 0x70 };
+const sha1_hash_oid = [_]u8{ 0x2b, 0x0e, 0x03, 0x02, 0x1a };
+const sha256_hash_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
 const ext_key_usage_oid = [_]u8{ 0x55, 0x1d, 0x25 };
 const ocsp_signing_oid = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 };
 
@@ -316,34 +318,48 @@ fn verifyOcspSignature(tbs: []const u8, sig_oid: []const u8, sig: []const u8, re
 }
 
 fn validateCertId(d: *DerDecoder, leaf_der: []const u8) StapleError!void {
+    // RFC 6960 §4.1.1:
+    // CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
     const seq = d.sequence() orelse return error.OcspMalformed;
-    _ = seq;
-    const hash_alg = d.sequence() orelse return error.OcspMalformed;
-    _ = hash_alg;
-    if (d.byte() != 0x04) return error.OcspMalformed;
-    const hash_len = d.byte() orelse return error.OcspMalformed;
-    const hash_val = d.slice(hash_len) orelse return error.OcspMalformed;
-    const issuer_seq = d.sequence() orelse return error.OcspMalformed;
-    _ = issuer_seq;
-    _ = d.skipObject() orelse return error.OcspMalformed;
-    _ = d.skipObject() orelse return error.OcspMalformed;
+    const seq_end = d.pos + seq.len;
+    const hash_oid = parseAlgorithmIdentifier(d) orelse return error.OcspMalformed;
+    const issuer_name_hash = d.octetString() orelse return error.OcspMalformed;
+    _ = d.octetString() orelse return error.OcspMalformed; // issuerKeyHash
     const serial = d.integer() orelse return error.OcspMalformed;
-    if (hash_len == 20) {
-        var sha1: [20]u8 = undefined;
-        crypto.hash.Sha1.hash(leaf_der, &sha1, .{});
-        if (!std.mem.eql(u8, &sha1, hash_val)) return error.OcspCertMismatch;
+    if (d.pos != seq_end) return error.OcspMalformed;
+
+    const leaf: Certificate = .{ .buffer = leaf_der, .index = 0 };
+    const leaf_parsed = leaf.parse() catch return error.OcspMalformed;
+    const issuer_der = leaf_parsed.issuer();
+
+    if (std.mem.eql(u8, hash_oid, &sha1_hash_oid)) {
+        if (issuer_name_hash.len != 20) return error.OcspMalformed;
+        var expected: [20]u8 = undefined;
+        crypto.hash.Sha1.hash(issuer_der, &expected, .{});
+        if (!std.mem.eql(u8, &expected, issuer_name_hash)) return error.OcspCertMismatch;
+    } else if (std.mem.eql(u8, hash_oid, &sha256_hash_oid)) {
+        if (issuer_name_hash.len != 32) return error.OcspMalformed;
+        var expected: [32]u8 = undefined;
+        crypto.hash.sha2.Sha256.hash(issuer_der, &expected, .{});
+        if (!std.mem.eql(u8, &expected, issuer_name_hash)) return error.OcspCertMismatch;
+    } else {
+        return error.OcspMalformed;
     }
+
     const leaf_serial = leafSerialNumber(leaf_der) orelse return error.OcspMalformed;
-    if (!std.mem.eql(u8, leaf_serial, serial)) return error.OcspCertMismatch;
+    const norm_leaf = if (leaf_serial.len > 1 and leaf_serial[0] == 0) leaf_serial[1..] else leaf_serial;
+    const norm_ocsp = if (serial.len > 1 and serial[0] == 0) serial[1..] else serial;
+    if (!std.mem.eql(u8, norm_leaf, norm_ocsp)) return error.OcspCertMismatch;
 }
 
 fn leafSerialNumber(leaf_der: []const u8) ?[]const u8 {
     var d = DerDecoder.init(leaf_der);
-    _ = d.sequence() orelse return null;
+    _ = d.sequence() orelse return null; // Certificate
+    _ = d.sequence() orelse return null; // TBSCertificate
     if (d.remaining() > 0 and d.peekTag() == 0xa0) {
-        _ = d.skipObject() orelse return null;
+        _ = d.skipObject() orelse return null; // [0] EXPLICIT Version
     }
-    return d.integer();
+    return d.integer(); // serialNumber
 }
 
 const DerDecoder = struct {
@@ -399,7 +415,13 @@ const DerDecoder = struct {
 
     fn integer(self: *DerDecoder) ?[]const u8 {
         if (self.byte() != 0x02) return null;
-        const len = self.byte() orelse return null;
+        const len = self.decodeLength() orelse return null;
+        return self.slice(len);
+    }
+
+    fn octetString(self: *DerDecoder) ?[]const u8 {
+        if (self.byte() != 0x04) return null;
+        const len = self.decodeLength() orelse return null;
         return self.slice(len);
     }
 
@@ -441,6 +463,8 @@ fn parseGeneralizedTime(s: []const u8) ?i64 {
     const hour = std.fmt.parseInt(u8, digits[8..10], 10) catch return null;
     const min = std.fmt.parseInt(u8, digits[10..12], 10) catch return null;
     const sec = std.fmt.parseInt(u8, digits[12..14], 10) catch return null;
+    if (year < 1970 or month < 1 or month > 12 or day < 1 or day > 31) return null;
+    if (hour > 23 or min > 59 or sec > 60) return null;
     const day_sec = @as(i64, hour) * 3600 + @as(i64, min) * 60 + sec;
     return generalizedTimeToEpochSec(year, month, day) + day_sec;
 }
@@ -576,4 +600,78 @@ test "verifyOcspSignature accepts ECDSA-P384 SHA384 and Ed25519 over TBS" {
     const ed_sig = try ed_kp.sign(&tbs, null);
     const ed_sig_bytes = ed_sig.toBytes();
     try verifyOcspSignature(&tbs, &ed25519_oid, &ed_sig_bytes, ed_pair.bundle.bytes.items);
+}
+
+test "validateCertId matches RFC 6960 issuerNameHash and leaf serial and rejects bad times" {
+    const common = @import("handshake_common.zig");
+    const p384_cert_pem =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBzzCCAVagAwIBAgIUZPL5nFeYL9KzUGcotCJIESOowSEwCgYIKoZIzj0EAwMw
+        \\FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwNjE2NTUyMloXDTQ2MTIwMTE2
+        \\NTUyMlowFDESMBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACID
+        \\YgAEQYskIn9SZszt0AHENGvXQyal/V/nEG02VsmIc5SvoT9ZQ6ufQcgijXK8Z6FO
+        \\CFeGndv/uHPdh7qebp0jRL1AfTC+TmjncwqbD8cusFC9/eBKrlXblEiwDfVA7DHl
+        \\+7Ylo2kwZzAdBgNVHQ4EFgQUHx82us0c3hNNLdWSZDmwV/8osKIwHwYDVR0jBBgw
+        \\FoAUHx82us0c3hNNLdWSZDmwV/8osKIwDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREE
+        \\DTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwMDZwAwZAIwZ0Yh6NHSLTat+hCA1g6V
+        \\LqjsE7YL9EFF+PW6F0gzJGNcWXwDPWE7825E9cNQ8Og7AjBWoxkd7WdUuuGRL4qd
+        \\1mMriMXO6IL+1z/WSA5Du1HbGVj1AtKjprTlg/nkeZmE1KA=
+        \\-----END CERTIFICATE-----
+    ;
+    const p384_key_pem =
+        \\-----BEGIN EC PRIVATE KEY-----
+        \\MIGkAgEBBDBWPsZikGxOkqzn6ednV4TZCFMpZIsRWGkI8ZqSwNj+VLbuSe52fayb
+        \\H19eVY3FaxygBwYFK4EEACKhZANiAARBiyQif1JmzO3QAcQ0a9dDJqX9X+cQbTZW
+        \\yYhzlK+hP1lDq59ByCKNcrxnoU4IV4ad2/+4c92Hup5unSNEvUB9ML5OaOdzCpsP
+        \\xy6wUL394EquVduUSLAN9UDsMeX7tiU=
+        \\-----END EC PRIVATE KEY-----
+    ;
+    var pair = try common.CertKeyPair.fromPem(std.testing.allocator, p384_cert_pem, p384_key_pem);
+    defer pair.deinit(std.testing.allocator);
+    const leaf_der = pair.bundle.bytes.items;
+    const leaf: Certificate = .{ .buffer = leaf_der, .index = 0 };
+    const parsed = try leaf.parse();
+    const serial = leafSerialNumber(leaf_der).?;
+
+    // Build an RFC 6960 CertID with SHA-256(leaf.issuer()) and matching serial.
+    var issuer_hash: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash(parsed.issuer(), &issuer_hash, .{});
+    const fake_key_hash: [32]u8 = @splat(0xAA);
+
+    var body: [256]u8 = undefined;
+    var pos: usize = 0;
+    // AlgorithmIdentifier SEQUENCE { OID sha256, NULL }
+    const alg_der = [_]u8{ 0x30, 0x0d, 0x06, 0x09 } ++ sha256_hash_oid ++ [_]u8{ 0x05, 0x00 };
+    @memcpy(body[pos..][0..alg_der.len], &alg_der);
+    pos += alg_der.len;
+    body[pos] = 0x04;
+    body[pos + 1] = 32;
+    @memcpy(body[pos + 2 ..][0..32], &issuer_hash);
+    pos += 34;
+    body[pos] = 0x04;
+    body[pos + 1] = 32;
+    @memcpy(body[pos + 2 ..][0..32], &fake_key_hash);
+    pos += 34;
+    body[pos] = 0x02;
+    body[pos + 1] = @intCast(serial.len);
+    @memcpy(body[pos + 2 ..][0..serial.len], serial);
+    pos += 2 + serial.len;
+
+    var cert_id: [260]u8 = undefined;
+    cert_id[0] = 0x30;
+    cert_id[1] = @intCast(pos);
+    @memcpy(cert_id[2..][0..pos], body[0..pos]);
+
+    var d = DerDecoder.init(cert_id[0 .. 2 + pos]);
+    try validateCertId(&d, leaf_der);
+
+    // Tampered serial must return OcspCertMismatch.
+    cert_id[2 + pos - 1] ^= 0x01;
+    var d_bad = DerDecoder.init(cert_id[0 .. 2 + pos]);
+    try std.testing.expectError(error.OcspCertMismatch, validateCertId(&d_bad, leaf_der));
+
+    // Malformed GeneralizedTime with month=00 must return null (not underflow panic).
+    try std.testing.expect(parseGeneralizedTime("20260001000000Z") == null);
+    try std.testing.expect(parseGeneralizedTime("19600101000000Z") == null);
+    try std.testing.expect(parseGeneralizedTime("20261206090000Z") != null);
 }

@@ -56,9 +56,22 @@ export fn zigt_ctx_create(mode: Mode) ?*Context {
 
 export fn zigt_ctx_destroy(ctx: ?*Context) void {
     if (ctx) |c| {
+        if (c.server_opt.session_tickets) |*st| {
+            std.crypto.secureZero(u8, std.mem.asBytes(&st.keys));
+        }
         if (c.cipher_list_owned) |list| c.allocator.free(list);
         c.allocator.destroy(c);
     }
+}
+
+export fn zigt_ctx_set_ciphers(ctx: ?*Context, ciphers: [*:0]const u8) Error {
+    const c = ctx orelse return .ssl;
+    const parsed = tls.cipher_names.parseCipherList(c.allocator, std.mem.span(ciphers)) catch return .ssl;
+    if (c.cipher_list_owned) |old| c.allocator.free(old);
+    c.cipher_list_owned = parsed;
+    c.client_opt.cipher_suites = parsed;
+    c.server_opt.cipher_suites = parsed;
+    return .ok;
 }
 
 export fn zigt_ctx_set_host(ctx: ?*Context, host: [*:0]const u8) void {
@@ -137,6 +150,7 @@ export fn zigt_conn_create(ctx: ?*Context) ?*Connection {
 
 export fn zigt_conn_destroy(conn: ?*Connection) void {
     if (conn) |c| {
+        if (c.conn) |*nc| nc.deinit();
         if (c.client) |*cli| cli.deinit();
         c.ctx.allocator.destroy(c);
     }
@@ -211,6 +225,61 @@ export fn zigt_conn_get_send_len(conn: ?*Connection) usize {
     return 0;
 }
 
+export fn zigt_conn_encrypt(
+    conn: ?*Connection,
+    plaintext: [*]const u8,
+    plaintext_len: usize,
+    out_buf: [*]u8,
+    out_buf_len: usize,
+    out_written: *usize,
+) Error {
+    const c = conn orelse return .ssl;
+    const nc = &(c.conn orelse return .ssl);
+    const res = nc.encrypt(plaintext[0..plaintext_len], out_buf[0..out_buf_len]) catch |err| {
+        c.last_error = err;
+        return mapError(err);
+    };
+    out_written.* = res.ciphertext.len;
+    return .ok;
+}
+
+export fn zigt_conn_decrypt(
+    conn: ?*Connection,
+    ciphertext: [*]const u8,
+    ciphertext_len: usize,
+    out_buf: [*]u8,
+    out_buf_len: usize,
+    out_written: *usize,
+    out_consumed: *usize,
+) Error {
+    const c = conn orelse return .ssl;
+    const nc = &(c.conn orelse return .ssl);
+    const res = nc.decrypt(ciphertext[0..ciphertext_len], out_buf[0..out_buf_len]) catch |err| {
+        c.last_error = err;
+        return mapError(err);
+    };
+    out_written.* = res.cleartext.len;
+    out_consumed.* = res.ciphertext_pos;
+    if (res.closed) return .zero_return;
+    return .ok;
+}
+
+export fn zigt_conn_close(
+    conn: ?*Connection,
+    out_buf: [*]u8,
+    out_buf_len: usize,
+    out_written: *usize,
+) Error {
+    const c = conn orelse return .ssl;
+    const nc = &(c.conn orelse return .ssl);
+    const closed = nc.close(out_buf[0..out_buf_len]) catch |err| {
+        c.last_error = err;
+        return mapError(err);
+    };
+    out_written.* = closed.len;
+    return .ok;
+}
+
 fn mapError(err: anyerror) Error {
     return switch (err) {
         error.EndOfStream, error.InputBufferUndersize => .want_read,
@@ -256,4 +325,25 @@ test "embed C API post-quantum and CNSA 2.0 configuration" {
     try std.testing.expectEqual(Error.ok, zigt_conn_do_handshake(srv, &cs_buf, c2_len, &sc_buf, sc_buf.len));
     try std.testing.expect(zigt_conn_handshake_done(cli));
     try std.testing.expect(zigt_conn_handshake_done(srv));
+
+    // Verify encrypted data exchange and close_notify through the C API.
+    const msg = "CNSA 2.0 over C embedding API";
+    var enc_len: usize = 0;
+    try std.testing.expectEqual(Error.ok, zigt_conn_encrypt(cli, msg.ptr, msg.len, &cs_buf, cs_buf.len, &enc_len));
+    try std.testing.expect(enc_len > msg.len);
+
+    var dec_buf: [128]u8 = undefined;
+    var dec_len: usize = 0;
+    var consumed: usize = 0;
+    try std.testing.expectEqual(Error.ok, zigt_conn_decrypt(srv, &cs_buf, enc_len, &dec_buf, dec_buf.len, &dec_len, &consumed));
+    try std.testing.expectEqual(enc_len, consumed);
+    try std.testing.expectEqualStrings(msg, dec_buf[0..dec_len]);
+
+    var close_len: usize = 0;
+    try std.testing.expectEqual(Error.ok, zigt_conn_close(srv, &sc_buf, sc_buf.len, &close_len));
+    try std.testing.expectEqual(Error.zero_return, zigt_conn_decrypt(cli, &sc_buf, close_len, &dec_buf, dec_buf.len, &dec_len, &consumed));
+
+    // Verify zigt_ctx_set_ciphers with @SECLEVEL=5.
+    try std.testing.expectEqual(Error.ok, zigt_ctx_set_ciphers(cli_ctx, "@SECLEVEL=5:CNSA2"));
+    try std.testing.expectEqual(Error.ssl, zigt_ctx_set_ciphers(cli_ctx, "@SECLEVEL=5:ECDHE-RSA-AES128-SHA"));
 }
