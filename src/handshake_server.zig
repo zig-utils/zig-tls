@@ -111,7 +111,7 @@ pub const Options = struct {
 };
 
 const default_named_groups = &[_]proto.NamedGroup{ .x25519, .secp256r1, .secp384r1 };
-const pq_named_groups = &[_]proto.NamedGroup{ .x25519_ml_kem768, .x25519, .secp384r1, .secp256r1 };
+const pq_named_groups = common.named_groups.post_quantum;
 
 pub const ClientAuth = struct {
     /// Set of root certificate authorities that server use when verifying
@@ -131,8 +131,8 @@ pub const ClientAuth = struct {
 };
 
 pub const Handshake = struct {
-    // public key len: x25519 = 32, secp256r1 = 65, secp384r1 = 97, ml_kem = 1120
-    const max_pub_key_len = 1216;
+    // Largest key share: SecP384r1MLKEM1024 = 97 + 1568 = 1665 bytes.
+    const max_pub_key_len = DhKeyPair.max_share_len;
 
     /// Underlying network connection stream reader/writer pair.
     input: *Io.Reader,

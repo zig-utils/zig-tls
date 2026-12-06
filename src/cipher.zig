@@ -984,6 +984,8 @@ pub const cipher_suites = struct {
     pub const tls12 = &(tls12_secure ++ tls12_weak);
     pub const secure = &(tls13_ ++ tls12_secure);
     pub const all = &(tls13_ ++ tls12_secure ++ tls12_weak);
+    /// NSA CNSA 2.0 / 256-bit post-quantum symmetric profile (128-bit security under Grover's algorithm).
+    pub const cnsa2 = &[_]CipherSuite{.AES_256_GCM_SHA384};
 
     pub fn includes(list: []const CipherSuite, cs: CipherSuite) bool {
         for (list) |s| {

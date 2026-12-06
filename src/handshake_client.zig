@@ -261,8 +261,8 @@ pub const Handshake = struct {
     cipher: Cipher = undefined,
     cert: CertificateParser = undefined,
     client_certificate_requested: bool = false,
-    // public key len: x25519 = 32, secp256r1 = 65, secp384r1 = 97, x25519_ml_kem768 = 1120
-    server_pub_key_buf: [1120]u8 = undefined,
+    // Largest server key share: SecP384r1MLKEM1024 = 97 + 1568 = 1665 bytes.
+    server_pub_key_buf: [DhKeyPair.max_share_len]u8 = undefined,
     server_pub_key: []const u8 = undefined,
     pre_shared_selected_identity: ?u16 = null,
     // statistics
@@ -514,15 +514,13 @@ pub const Handshake = struct {
     fn makeClientHello(h: *Self, opt: Options, resumption_ticket: ?ResumptionTicket) !void {
         // Prepare data
         const tls_versions = try CipherSuite.versions(opt.cipher_suites);
+        var keys_buf: [8][]const u8 = undefined;
         const shared_keys: []const []const u8 = if (tls_versions != .tls_1_2) brk: {
-            if (opt.named_groups.len == 1) {
-                break :brk &[_][]const u8{try h.dh_kp.publicKey(opt.named_groups[0])};
-            }
-            var keys: [supported_named_groups.len][]const u8 = undefined;
+            if (opt.named_groups.len > keys_buf.len) return error.TlsIllegalParameter;
             for (opt.named_groups, 0..) |ng, i| {
-                keys[i] = try h.dh_kp.publicKey(ng);
+                keys_buf[i] = try h.dh_kp.publicKey(ng);
             }
-            break :brk keys[0..opt.named_groups.len];
+            break :brk keys_buf[0..opt.named_groups.len];
         } else &.{};
         const supported_versions = switch (tls_versions) {
             .both => &[_]proto.Version{ .tls_1_3, .tls_1_2 },

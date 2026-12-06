@@ -18,8 +18,26 @@ const nistz_p256 = @import("crypto/p256_nistz.zig");
 const EcdsaP256Sha256 = ecdsa_p256.EcdsaP256Sha256;
 const EcdsaP384Sha384 = crypto.sign.ecdsa.EcdsaP384Sha384;
 const MLKem768 = crypto.kem.ml_kem.MLKem768;
+const MLKem1024 = crypto.kem.ml_kem.MLKem1024;
 const ocsp_mod = @import("ocsp.zig");
 const rng = @import("random.zig");
+
+/// Curated named-group presets for common security profiles.
+pub const named_groups = struct {
+    /// Classical ECDHE groups (TLS 1.2 + TLS 1.3).
+    pub const classical = &[_]proto.NamedGroup{ .x25519, .secp384r1, .secp256r1 };
+    /// Hybrid post-quantum preferred (X25519MLKEM768 first), with classical fallback.
+    pub const post_quantum = &[_]proto.NamedGroup{
+        .x25519_ml_kem768,
+        .secp384r1_ml_kem1024,
+        .secp256r1_ml_kem768,
+        .x25519,
+        .secp384r1,
+        .secp256r1,
+    };
+    /// NSA CNSA 2.0 / NIST Level 5 profile (SecP384r1MLKEM1024 with P-384 interim fallback).
+    pub const cnsa2 = &[_]proto.NamedGroup{ .secp384r1_ml_kem1024, .secp384r1 };
+};
 
 pub const supported_signature_algorithms = &[_]proto.SignatureScheme{
     .ecdsa_secp256r1_sha256,
@@ -1134,14 +1152,20 @@ pub const DhKeyPair = struct {
     secp256r1_kp: EcdsaP256Sha256.KeyPair = undefined,
     secp384r1_kp: EcdsaP384Sha384.KeyPair = undefined,
     ml_kem768: MLKem768.KeyPair = undefined,
+    ml_kem1024: MLKem1024.KeyPair = undefined,
     ffdhe2048_kp: Ffdhe2048 = undefined,
 
-    secp256r1_pk_buf: [EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length]u8 = undefined, //65 bytes
-    secp384r1_pk_buf: [EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length]u8 = undefined, //97
-    ml_kem768_pk_buf: [MLKem768.PublicKey.encoded_length + X25519.public_length]u8 = undefined, // 1216
+    secp256r1_pk_buf: [EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length]u8 = undefined, // 65 bytes
+    secp384r1_pk_buf: [EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length]u8 = undefined, // 97 bytes
+    // Dedicated per-group hybrid buffers so a ClientHello can offer multiple
+    // hybrid key_share entries simultaneously without overwriting earlier shares.
+    x25519_ml_kem768_pk_buf: [MLKem768.PublicKey.encoded_length + X25519.public_length]u8 = undefined, // 1216 bytes
+    secp256r1_ml_kem768_pk_buf: [EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length + MLKem768.PublicKey.encoded_length]u8 = undefined, // 1249 bytes
+    secp384r1_ml_kem1024_pk_buf: [EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length + MLKem1024.PublicKey.encoded_length]u8 = undefined, // 1665 bytes
     shared_key_buf: [256]u8 = undefined,
 
-    pub const seed_len = 32 + 32 + 48 + 64 + 64 + 32;
+    pub const max_share_len = EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length + MLKem1024.PublicKey.encoded_length;
+    pub const seed_len = 32 + 32 + 48 + 64 + 64 + 64 + 32;
     pub const x25519_seed_len = X25519.seed_length;
 
     pub fn initX25519(seed: [x25519_seed_len]u8) !DhKeyPair {
@@ -1153,12 +1177,15 @@ pub const DhKeyPair = struct {
         return kp;
     }
 
-    pub fn init(seed: [seed_len]u8, named_groups: []const proto.NamedGroup) !DhKeyPair {
-        if (named_groups.len == 1 and named_groups[0] == .x25519)
+    pub fn init(seed: [seed_len]u8, groups: []const proto.NamedGroup) !DhKeyPair {
+        if (groups.len == 1 and groups[0] == .x25519)
             return initX25519(seed[0..x25519_seed_len].*);
         var kp: DhKeyPair = .{};
         var x25519_ready = false;
-        for (named_groups) |ng|
+        var p256_ready = false;
+        var p384_ready = false;
+        var kem768_ready = false;
+        for (groups) |ng|
             switch (ng) {
                 .x25519 => if (!x25519_ready) {
                     kp.x25519_kp = .{
@@ -1167,8 +1194,14 @@ pub const DhKeyPair = struct {
                     };
                     x25519_ready = true;
                 },
-                .secp256r1 => kp.secp256r1_kp = try EcdsaP256Sha256.KeyPair.generateDeterministic(seed[32..][0..EcdsaP256Sha256.KeyPair.seed_length].*),
-                .secp384r1 => kp.secp384r1_kp = try EcdsaP384Sha384.KeyPair.generateDeterministic(seed[32 + 32 ..][0..EcdsaP384Sha384.KeyPair.seed_length].*),
+                .secp256r1 => if (!p256_ready) {
+                    kp.secp256r1_kp = try EcdsaP256Sha256.KeyPair.generateDeterministic(seed[32..][0..EcdsaP256Sha256.KeyPair.seed_length].*);
+                    p256_ready = true;
+                },
+                .secp384r1 => if (!p384_ready) {
+                    kp.secp384r1_kp = try EcdsaP384Sha384.KeyPair.generateDeterministic(seed[32 + 32 ..][0..EcdsaP384Sha384.KeyPair.seed_length].*);
+                    p384_ready = true;
+                },
                 .x25519_ml_kem768 => {
                     if (!x25519_ready) {
                         kp.x25519_kp = .{
@@ -1177,16 +1210,37 @@ pub const DhKeyPair = struct {
                         };
                         x25519_ready = true;
                     }
-                    kp.ml_kem768 = try MLKem768.KeyPair.generateDeterministic(seed[32 + 32 + 48 + 64 ..][0..MLKem768.seed_length].*);
+                    if (!kem768_ready) {
+                        kp.ml_kem768 = try MLKem768.KeyPair.generateDeterministic(seed[32 + 32 + 48 + 64 ..][0..MLKem768.seed_length].*);
+                        kem768_ready = true;
+                    }
                 },
-                .ffdhe2048 => kp.ffdhe2048_kp = try Ffdhe2048.generateDeterministic(seed[32 + 32 + 48 + 64 + 64 ..][0..32].*),
+                .secp256r1_ml_kem768 => {
+                    if (!p256_ready) {
+                        kp.secp256r1_kp = try EcdsaP256Sha256.KeyPair.generateDeterministic(seed[32..][0..EcdsaP256Sha256.KeyPair.seed_length].*);
+                        p256_ready = true;
+                    }
+                    if (!kem768_ready) {
+                        kp.ml_kem768 = try MLKem768.KeyPair.generateDeterministic(seed[32 + 32 + 48 + 64 ..][0..MLKem768.seed_length].*);
+                        kem768_ready = true;
+                    }
+                },
+                .secp384r1_ml_kem1024 => {
+                    if (!p384_ready) {
+                        kp.secp384r1_kp = try EcdsaP384Sha384.KeyPair.generateDeterministic(seed[32 + 32 ..][0..EcdsaP384Sha384.KeyPair.seed_length].*);
+                        p384_ready = true;
+                    }
+                    kp.ml_kem1024 = try MLKem1024.KeyPair.generateDeterministic(seed[32 + 32 + 48 + 64 + 64 ..][0..MLKem1024.seed_length].*);
+                },
+                .ffdhe2048 => kp.ffdhe2048_kp = try Ffdhe2048.generateDeterministic(seed[32 + 32 + 48 + 64 + 64 + 64 ..][0..32].*),
                 .x448, .secp521r1 => return error.TlsIllegalParameter,
                 else => return error.TlsIllegalParameter,
             };
         return kp;
     }
 
-    // x25519: 32,  secp256r1: 32, secp384r1: 48, x25519_ml_kem768: 64
+    // Shared key lengths: x25519: 32, secp256r1: 32, secp384r1: 48,
+    // x25519_ml_kem768: 64, secp256r1_ml_kem768: 64, secp384r1_ml_kem1024: 80.
     pub fn sharedKey(self: *DhKeyPair, named_group: proto.NamedGroup, server_pub_key: []const u8) ![]const u8 {
         return switch (named_group) {
             .x25519 => {
@@ -1211,16 +1265,50 @@ pub const DhKeyPair = struct {
                 return self.shared_key_buf[0..48];
             },
             .x25519_ml_kem768 => {
-                const hksl = crypto.kem.ml_kem.MLKem768.ciphertext_length;
-                const xksl = hksl + crypto.dh.X25519.public_length;
+                const hksl = MLKem768.ciphertext_length;
+                const xksl = hksl + X25519.public_length;
                 if (server_pub_key.len != xksl) return error.TlsIllegalParameter;
 
                 const hsk = self.ml_kem768.secret_key.decaps(server_pub_key[0..hksl]) catch
                     return error.TlsDecryptFailure;
-                const xsk = crypto.dh.X25519.scalarmult(self.x25519_kp.secret_key, server_pub_key[hksl..xksl].*) catch
+                const xsk = X25519.scalarmult(self.x25519_kp.secret_key, server_pub_key[hksl..xksl].*) catch
                     return error.TlsDecryptFailure;
-                const shared_len = crypto.kem.ml_kem.MLKem768.shared_length + X25519.public_length;
-                self.shared_key_buf[0..shared_len].* = (hsk ++ xsk);
+                const shared_len = MLKem768.shared_length + X25519.shared_length;
+                self.shared_key_buf[0..shared_len].* = hsk ++ xsk;
+                return self.shared_key_buf[0..shared_len];
+            },
+            .secp256r1_ml_kem768 => {
+                // IETF draft-ietf-tls-ecdhe-mlkem: SecP256r1 (65B) || ML-KEM-768 ct (1088B)
+                const ec_len = EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length;
+                const ct_len = MLKem768.ciphertext_length;
+                if (server_pub_key.len != ec_len + ct_len) return error.TlsIllegalParameter;
+
+                const pk = EcdsaP256Sha256.PublicKey.fromSec1(server_pub_key[0..ec_len]) catch
+                    return error.TlsIllegalParameter;
+                const mul = pk.p.mulPublic(self.secp256r1_kp.secret_key.bytes, .big) catch
+                    return error.TlsDecryptFailure;
+                const ec_ss = mul.affineCoordinates().x.toBytes(.big);
+                const kem_ss = self.ml_kem768.secret_key.decaps(server_pub_key[ec_len..][0..ct_len]) catch
+                    return error.TlsDecryptFailure;
+                const shared_len = ec_ss.len + MLKem768.shared_length;
+                self.shared_key_buf[0..shared_len].* = ec_ss ++ kem_ss;
+                return self.shared_key_buf[0..shared_len];
+            },
+            .secp384r1_ml_kem1024 => {
+                // IETF draft-ietf-tls-ecdhe-mlkem: SecP384r1 (97B) || ML-KEM-1024 ct (1568B)
+                const ec_len = EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length;
+                const ct_len = MLKem1024.ciphertext_length;
+                if (server_pub_key.len != ec_len + ct_len) return error.TlsIllegalParameter;
+
+                const pk = EcdsaP384Sha384.PublicKey.fromSec1(server_pub_key[0..ec_len]) catch
+                    return error.TlsIllegalParameter;
+                const mul = pk.p.mulPublic(self.secp384r1_kp.secret_key.bytes, .big) catch
+                    return error.TlsDecryptFailure;
+                const ec_ss = mul.affineCoordinates().x.toBytes(.big);
+                const kem_ss = self.ml_kem1024.secret_key.decaps(server_pub_key[ec_len..][0..ct_len]) catch
+                    return error.TlsDecryptFailure;
+                const shared_len = ec_ss.len + MLKem1024.shared_length;
+                self.shared_key_buf[0..shared_len].* = ec_ss ++ kem_ss;
                 return self.shared_key_buf[0..shared_len];
             },
             .ffdhe2048 => {
@@ -1233,7 +1321,7 @@ pub const DhKeyPair = struct {
         };
     }
 
-    // Returns 32, 65, 97 or 1216 bytes ml_kem
+    // Returns 32, 65, 97, 1216, 1249, or 1665 bytes.
     pub fn publicKey(self: *DhKeyPair, named_group: proto.NamedGroup) ![]const u8 {
         return switch (named_group) {
             .x25519 => &self.x25519_kp.public_key,
@@ -1246,8 +1334,18 @@ pub const DhKeyPair = struct {
                 return &self.secp384r1_pk_buf;
             },
             .x25519_ml_kem768 => {
-                self.ml_kem768_pk_buf = self.ml_kem768.public_key.toBytes() ++ self.x25519_kp.public_key;
-                return &self.ml_kem768_pk_buf;
+                self.x25519_ml_kem768_pk_buf = self.ml_kem768.public_key.toBytes() ++ self.x25519_kp.public_key;
+                return &self.x25519_ml_kem768_pk_buf;
+            },
+            .secp256r1_ml_kem768 => {
+                const ec_pk = self.secp256r1_kp.public_key.toUncompressedSec1();
+                self.secp256r1_ml_kem768_pk_buf = ec_pk ++ self.ml_kem768.public_key.toBytes();
+                return &self.secp256r1_ml_kem768_pk_buf;
+            },
+            .secp384r1_ml_kem1024 => {
+                const ec_pk = self.secp384r1_kp.public_key.toUncompressedSec1();
+                self.secp384r1_ml_kem1024_pk_buf = ec_pk ++ self.ml_kem1024.public_key.toBytes();
+                return &self.secp384r1_ml_kem1024_pk_buf;
             },
             .ffdhe2048 => return &self.ffdhe2048_kp.public_key,
             .x448, .secp521r1 => return error.TlsIllegalParameter,
@@ -1284,11 +1382,69 @@ pub const DhKeyPair = struct {
                 ) catch return error.TlsIllegalParameter;
 
                 const server_share_len = ct_len + X25519.public_length;
-                self.ml_kem768_pk_buf[0..server_share_len].* = enc.ciphertext ++ self.x25519_kp.public_key;
+                self.x25519_ml_kem768_pk_buf[0..server_share_len].* = enc.ciphertext ++ self.x25519_kp.public_key;
                 const shared_len = MLKem768.shared_length + X25519.shared_length;
                 self.shared_key_buf[0..shared_len].* = enc.shared_secret ++ xsk;
                 return .{
-                    .server_share = self.ml_kem768_pk_buf[0..server_share_len],
+                    .server_share = self.x25519_ml_kem768_pk_buf[0..server_share_len],
+                    .shared_key = self.shared_key_buf[0..shared_len],
+                };
+            },
+            .secp256r1_ml_kem768 => {
+                const ec_len = EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length;
+                const pk_len = MLKem768.PublicKey.encoded_length;
+                const ct_len = MLKem768.ciphertext_length;
+                if (client_share.len != ec_len + pk_len) return error.TlsIllegalParameter;
+
+                const client_ec_pk = EcdsaP256Sha256.PublicKey.fromSec1(client_share[0..ec_len]) catch
+                    return error.TlsIllegalParameter;
+                const mul = client_ec_pk.p.mulPublic(self.secp256r1_kp.secret_key.bytes, .big) catch
+                    return error.TlsIllegalParameter;
+                const ec_ss = mul.affineCoordinates().x.toBytes(.big);
+
+                const client_kem_pk = MLKem768.PublicKey.fromBytes(client_share[ec_len..][0..pk_len]) catch
+                    return error.TlsIllegalParameter;
+                var encaps_seed: [MLKem768.encaps_seed_length]u8 = undefined;
+                rng.fill(&encaps_seed);
+                defer crypto.secureZero(u8, &encaps_seed);
+                const enc = client_kem_pk.encapsDeterministic(&encaps_seed);
+
+                const server_ec_pk = self.secp256r1_kp.public_key.toUncompressedSec1();
+                const server_share_len = ec_len + ct_len;
+                self.secp256r1_ml_kem768_pk_buf[0..server_share_len].* = server_ec_pk ++ enc.ciphertext;
+                const shared_len = ec_ss.len + MLKem768.shared_length;
+                self.shared_key_buf[0..shared_len].* = ec_ss ++ enc.shared_secret;
+                return .{
+                    .server_share = self.secp256r1_ml_kem768_pk_buf[0..server_share_len],
+                    .shared_key = self.shared_key_buf[0..shared_len],
+                };
+            },
+            .secp384r1_ml_kem1024 => {
+                const ec_len = EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length;
+                const pk_len = MLKem1024.PublicKey.encoded_length;
+                const ct_len = MLKem1024.ciphertext_length;
+                if (client_share.len != ec_len + pk_len) return error.TlsIllegalParameter;
+
+                const client_ec_pk = EcdsaP384Sha384.PublicKey.fromSec1(client_share[0..ec_len]) catch
+                    return error.TlsIllegalParameter;
+                const mul = client_ec_pk.p.mulPublic(self.secp384r1_kp.secret_key.bytes, .big) catch
+                    return error.TlsIllegalParameter;
+                const ec_ss = mul.affineCoordinates().x.toBytes(.big);
+
+                const client_kem_pk = MLKem1024.PublicKey.fromBytes(client_share[ec_len..][0..pk_len]) catch
+                    return error.TlsIllegalParameter;
+                var encaps_seed: [MLKem1024.encaps_seed_length]u8 = undefined;
+                rng.fill(&encaps_seed);
+                defer crypto.secureZero(u8, &encaps_seed);
+                const enc = client_kem_pk.encapsDeterministic(&encaps_seed);
+
+                const server_ec_pk = self.secp384r1_kp.public_key.toUncompressedSec1();
+                const server_share_len = ec_len + ct_len;
+                self.secp384r1_ml_kem1024_pk_buf[0..server_share_len].* = server_ec_pk ++ enc.ciphertext;
+                const shared_len = ec_ss.len + MLKem1024.shared_length;
+                self.shared_key_buf[0..shared_len].* = ec_ss ++ enc.shared_secret;
+                return .{
+                    .server_share = self.secp384r1_ml_kem1024_pk_buf[0..server_share_len],
                     .shared_key = self.shared_key_buf[0..shared_len],
                 };
             },

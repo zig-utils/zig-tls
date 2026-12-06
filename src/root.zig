@@ -102,6 +102,7 @@ pub const config = struct {
     pub const W7Table = @import("crypto/ecdsa_p256.zig").W7Table;
 
     pub const cipher_suites = @import("cipher.zig").cipher_suites;
+    pub const named_groups = common.named_groups;
     pub const key_log = @import("key_log.zig");
 
     pub const Client = @import("handshake_client.zig").Options;
@@ -404,6 +405,91 @@ test "interop: TLS 1.3 post-quantum X25519MLKEM768 handshake and traffic" {
         var c_conn = nonblock.Connection.init(cli.cipher().?);
         var s_conn = nonblock.Connection.init(srv.cipher().?);
         const msg = "CNSA-style AES-256-GCM over X25519MLKEM768";
+        const enc = try s_conn.encrypt(msg, &sc_buf);
+        const dec = try c_conn.decrypt(enc.ciphertext, &cs_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+
+    // 3. SecP256r1MLKEM768 hybrid handshake + traffic.
+    {
+        const p256_pq = &[_]config.NamedGroup{.secp256r1_ml_kem768};
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .named_groups = p256_pq,
+            .cipher_suites = config.cipher_suites.tls13,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .enable_post_quantum = true,
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.secp256r1_ml_kem768, srv.inner.named_group);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "SecP256r1MLKEM768 hybrid TLS 1.3";
+        const enc = try c_conn.encrypt(msg, &cs_buf);
+        const dec = try s_conn.decrypt(enc.ciphertext, &sc_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+
+    // 4. NSA CNSA 2.0 profile: SecP384r1MLKEM1024 + AES_256_GCM_SHA384.
+    {
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .named_groups = config.named_groups.cnsa2,
+            .cipher_suites = config.cipher_suites.cnsa2,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .named_groups = config.named_groups.cnsa2,
+            .cipher_suites = config.cipher_suites.cnsa2,
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.secp384r1_ml_kem1024, srv.inner.named_group);
+        try testing.expectEqual(config.CipherSuite.AES_256_GCM_SHA384, srv.inner.cipher_suite);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "CNSA 2.0 SecP384r1MLKEM1024 + AES-256-GCM-SHA384";
+        const enc = try c_conn.encrypt(msg, &cs_buf);
+        const dec = try s_conn.decrypt(enc.ciphertext, &sc_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+
+    // 5. Full post_quantum preset offering all 3 hybrid groups simultaneously
+    // verifies per-group key_share buffers do not alias or overwrite each other.
+    {
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .named_groups = config.named_groups.post_quantum,
+            .cipher_suites = config.cipher_suites.tls13,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .named_groups = &[_]config.NamedGroup{.secp384r1_ml_kem1024},
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.secp384r1_ml_kem1024, srv.inner.named_group);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "Multi-hybrid ClientHello selecting SecP384r1MLKEM1024";
         const enc = try s_conn.encrypt(msg, &sc_buf);
         const dec = try c_conn.decrypt(enc.ciphertext, &cs_buf);
         try testing.expectEqualStrings(msg, dec.cleartext);
