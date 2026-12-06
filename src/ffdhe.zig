@@ -40,6 +40,7 @@ pub const KeyPair = struct {
         var counter: u32 = 0;
         while (true) : (counter += 1) {
             var expanded: [256]u8 = undefined;
+            defer crypto.secureZero(u8, &expanded);
             @memset(&expanded, 0);
             var hasher = crypto.hash.sha2.Sha256.init(.{});
             hasher.update(&seed);
@@ -66,11 +67,12 @@ pub const KeyPair = struct {
 
     pub fn sharedSecret(self: KeyPair, peer_public: []const u8) ![shared_secret_len]u8 {
         if (peer_public.len != public_key_len) return error.TlsIllegalParameter;
-        const peer = try Fe.fromBytes(self.modulus, peer_public, .big);
-        const two = try Fe.fromPrimitive(u8, self.modulus, 2);
-        if (peer.compare(two) != .gt) return error.TlsIllegalParameter;
-        const max = self.modulus.sub(self.modulus.one(), two);
-        if (peer.compare(max) != .lt) return error.TlsIllegalParameter;
+        const peer = Fe.fromBytes(self.modulus, peer_public, .big) catch return error.TlsIllegalParameter;
+        // RFC 7919 §5.1: validate 1 < peer_public < p - 1 to reject small-subgroup points.
+        const one = self.modulus.one();
+        if (peer.compare(one) != .gt) return error.TlsIllegalParameter;
+        const p_minus_1 = self.modulus.sub(self.modulus.zero, one);
+        if (peer.compare(p_minus_1) != .lt) return error.TlsIllegalParameter;
         const shared = try self.modulus.pow(peer, self.private_key);
         var out: [shared_secret_len]u8 = undefined;
         try shared.toBytes(&out, .big);
@@ -80,7 +82,7 @@ pub const KeyPair = struct {
 
 const testing = std.testing;
 
-test "ffdhe2048 roundtrip" {
+test "ffdhe2048 roundtrip and small-subgroup rejection" {
     var seed_a: [32]u8 = undefined;
     var seed_b: [32]u8 = undefined;
     @memset(&seed_a, 0x11);
@@ -90,4 +92,14 @@ test "ffdhe2048 roundtrip" {
     const sa = try a.sharedSecret(&b.public_key);
     const sb = try b.sharedSecret(&a.public_key);
     try testing.expectEqualSlices(u8, &sa, &sb);
+
+    // Reject 0, 1, p - 1, and p.
+    var bad: [public_key_len]u8 = @splat(0);
+    try testing.expectError(error.TlsIllegalParameter, a.sharedSecret(&bad));
+    bad[public_key_len - 1] = 1;
+    try testing.expectError(error.TlsIllegalParameter, a.sharedSecret(&bad));
+    bad = ffdhe2048_prime;
+    try testing.expectError(error.TlsIllegalParameter, a.sharedSecret(&bad));
+    bad[public_key_len - 1] -= 1; // p - 1
+    try testing.expectError(error.TlsIllegalParameter, a.sharedSecret(&bad));
 }

@@ -821,6 +821,8 @@ test {
     _ = @import("crypto/x25519_base.zig");
     _ = @import("crypto/ecdsa_p256.zig");
     _ = @import("rsa/rsa.zig");
+    _ = @import("rsa/der.zig");
+    _ = @import("cbc/main.zig");
     _ = @import("ocsp.zig");
     _ = @import("random.zig");
     _ = @import("embed.zig");

@@ -46,8 +46,15 @@ pub const Parser = struct {
     pub fn expectBitstring(self: *Parser) Error!BitString {
         const ele = try self.expect(.universal, false, .bitstring);
         const bytes = self.view(ele);
+        if (bytes.len == 0) return error.InvalidBitString;
         const right_padding = bytes[0];
         if (right_padding >= 8) return error.InvalidBitString;
+        if (right_padding > 0) {
+            if (bytes.len == 1) return error.InvalidBitString;
+            // X.690 §8.6.2.2 / §11.2.1: unused trailing bits MUST be zero in DER.
+            const unused_mask: u8 = (@as(u8, 1) << @intCast(right_padding)) - 1;
+            if ((bytes[bytes.len - 1] & unused_mask) != 0) return error.InvalidBitString;
+        }
         return .{
             .bytes = bytes[1..],
             .right_padding = @intCast(right_padding),
@@ -118,17 +125,18 @@ pub const Parser = struct {
 
         const info = @typeInfo(T);
         if (info != .int) @compileError(@typeName(T) ++ " is not an int type");
-        const Shift = std.math.Log2Int(u8);
+        if (bytes.len > @sizeOf(T)) return error.Overflow;
 
+        // DER integers are big-endian.
         var result: T = 0;
-        for (bytes, 0..) |b, index| {
-            const shifted = @shlWithOverflow(b, @as(Shift, @intCast(index * 8)));
-            if (shifted[1] == 1) return error.Overflow;
-
-            result |= shifted[0];
+        for (bytes) |b| {
+            if (@bitSizeOf(T) > 8) {
+                result = (result << 8) | @as(T, b);
+            } else {
+                result = @intCast(b);
+            }
         }
-
-        return @bitCast(result);
+        return result;
     }
 
     pub fn expectString(self: *Parser, allowed: std.EnumSet(String.Tag)) Error!String {
@@ -247,10 +255,13 @@ pub const Element = struct {
             return .{ .identifier = identifier, .slice = .{ .start = start, .end = end } };
         }
 
-        // long form between 0 and std.math.maxInt(u1024)
+        // long form: DER forbids indefinite length (0x80 => len_size == 0)
+        // and non-minimal leading zero bytes in the length octets.
         const len_size: u7 = @truncate(size_or_len_size);
+        if (len_size == 0 or len_size > @sizeOf(Index)) return error.InvalidLength;
+        if (index + 2 + len_size > bytes.len) return error.InvalidLength;
+        if (bytes[index + 2] == 0) return error.InvalidLength;
         start += len_size;
-        if (len_size > @sizeOf(Index)) return error.InvalidLength;
         const len = try reader.takeVarInt(Index, .big, len_size);
         if (len < 128) return error.InvalidLength; // should have used short form
 
@@ -275,10 +286,26 @@ test Element {
     }, Element.init(&long_form, 0));
 }
 
-test "parser.expectInt" {
+test "parser.expectInt and DER hardening" {
     const one = [_]u8{ 2, 1, 1 };
     var parser = Parser{ .bytes = &one };
     try std.testing.expectEqual(@as(u8, 1), try parser.expectInt(u8));
+
+    // Big-endian multi-byte integer decoding and overflow check.
+    const big = [_]u8{ 2, 2, 0x01, 0x02 };
+    var p_big = Parser{ .bytes = &big };
+    try std.testing.expectEqual(@as(u16, 0x0102), try p_big.expectInt(u16));
+    var p_ovf = Parser{ .bytes = &big };
+    try std.testing.expectError(error.Overflow, p_ovf.expectInt(u8));
+
+    // Empty bitstring (03 00) and non-zero unused bits must be rejected (no OOB panic).
+    const empty_bs = [_]u8{ 0x03, 0x00 };
+    var p_bs = Parser{ .bytes = &empty_bs };
+    try std.testing.expectError(error.InvalidBitString, p_bs.expectBitstring());
+
+    // Indefinite BER length (0x80) must be rejected in DER.
+    const indef = [_]u8{ 0x30, 0x80, 0x00, 0x00 };
+    try std.testing.expectError(error.InvalidLength, Element.init(&indef, 0));
 }
 
 pub const Identifier = packed struct(u8) {

@@ -16,16 +16,26 @@ const U = union(enum) {
 tx: U,
 rx: U,
 
-pub fn txBytes(k: *Ktls) []const u8 {
+pub fn txBytes(k: *const Ktls) []const u8 {
     return switch (k.tx) {
         inline else => |*v| mem.asBytes(v),
     };
 }
 
-pub fn rxBytes(k: *Ktls) []const u8 {
+pub fn rxBytes(k: *const Ktls) []const u8 {
     return switch (k.rx) {
         inline else => |*v| mem.asBytes(v),
     };
+}
+
+/// Securely zeroize copied TX/RX symmetric keys and IVs.
+pub fn zeroize(k: *Ktls) void {
+    switch (k.tx) {
+        inline else => |*v| std.crypto.secureZero(u8, mem.asBytes(v)),
+    }
+    switch (k.rx) {
+        inline else => |*v| std.crypto.secureZero(u8, mem.asBytes(v)),
+    }
 }
 
 pub const VERSION_1_2 = 0x0303;
