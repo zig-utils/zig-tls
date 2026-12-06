@@ -684,4 +684,6 @@ test {
     _ = @import("tls_hkdf.zig");
     _ = @import("crypto/x25519_base.zig");
     _ = @import("crypto/ecdsa_p256.zig");
+    _ = @import("rsa/rsa.zig");
+    _ = @import("ocsp.zig");
 }

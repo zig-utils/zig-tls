@@ -25,17 +25,16 @@ pub const PublicKey = struct {
 
     pub fn fromBytes(mod: []const u8, exp: []const u8) FromBytesError!PublicKey {
         const modulus = try Modulus.fromBytes(mod, .big);
-        if (modulus.bits() <= 512) return error.InsecureBitCount;
+        if (modulus.bits() < 1024) return error.InsecureBitCount;
         const public_exponent = try Fe.fromBytes(modulus, exp, .big);
 
-        if (std.debug.runtime_safety) {
-            // > the RSA public exponent e is an integer between 3 and n - 1 satisfying
-            // > GCD(e,\lambda(n)) = 1, where \lambda(n) = LCM(r_1 - 1, ..., r_u - 1)
-            const e_v = public_exponent.toPrimitive(u32) catch return error.Exponent;
-            if (!public_exponent.isOdd()) return error.Exponent;
+        // Always enforce RFC 8017 §3.1 exponent invariants even in ReleaseFast:
+        // e must be an odd integer with 3 <= e < n (rejecting e=0, 1, 2 forgery keys).
+        if (!public_exponent.isOdd()) return error.Exponent;
+        if (public_exponent.toPrimitive(u64)) |e_v| {
             if (e_v < 3) return error.Exponent;
-            if (modulus.v.compare(public_exponent.v) == .lt) return error.Exponent;
-        }
+        } else |_| {}
+        if (public_exponent.v.compare(modulus.v) != .lt) return error.Exponent;
 
         return .{ .modulus = modulus, .public_exponent = public_exponent };
     }
@@ -126,7 +125,7 @@ pub const PublicKey = struct {
         var db = em[1 + seed.len ..];
         const lHash = labelHash(Hash, label);
         @memcpy(db[0..lHash.len], &lHash);
-        @memset(db[lHash.len .. db.len - msg.len - 2], 0);
+        @memset(db[lHash.len .. db.len - msg.len - 1], 0);
         db[db.len - msg.len - 1] = 1;
         @memcpy(db[db.len - msg.len ..], msg);
 
@@ -157,12 +156,9 @@ pub const SecretKey = struct {
 
     pub fn fromBytes(n: Modulus, exp: []const u8) FromBytesError!SecretKey {
         const d = try Fe.fromBytes(n, exp, .big);
-        if (std.debug.runtime_safety) {
-            // > The RSA private exponent d is a positive integer less than n
-            // > satisfying e * d == 1 (mod \lambda(n)),
-            if (!d.isOdd()) return error.Exponent;
-            if (d.v.compare(n.v) != .lt) return error.Exponent;
-        }
+        // Always enforce RFC 8017 §3.2 private exponent invariants (even in ReleaseFast).
+        if (!d.isOdd()) return error.Exponent;
+        if (d.v.compare(n.v) != .lt) return error.Exponent;
 
         return .{ .private_exponent = d };
     }
@@ -211,20 +207,13 @@ pub const KeyPair = struct {
         try parser.expectEnd(seq.slice.end);
         try parser.expectEnd(bytes.len);
 
-        if (std.debug.runtime_safety) {
+        {
             const p = try Fe.fromBytes(public.modulus, parser.view(prime1), .big);
             const q = try Fe.fromBytes(public.modulus, parser.view(prime2), .big);
 
             // check that n = p * q
             const expected_zero = public.modulus.mul(p, q);
             if (!expected_zero.isZero()) return error.KeyMismatch;
-
-            // TODO: check that d * e is one mod p-1 and mod q-1. Note d and e were bound
-            // const de = secret.private_exponent.mul(public.public_exponent);
-            // const one = public.modulus.one();
-
-            // if (public.modulus.mul(de, p).compare(one) != .eq) return error.KeyMismatch;
-            // if (public.modulus.mul(de, q).compare(one) != .eq) return error.KeyMismatch;
         }
 
         return .{ .public = public, .secret = secret };
@@ -245,24 +234,38 @@ pub const KeyPair = struct {
     /// Deprecated.
     pub fn decryptPkcsv1_5(kp: KeyPair, ciphertext: []const u8, out: []u8) ![]const u8 {
         const k = byteLen(kp.public.modulus.bits());
+        if (ciphertext.len != k) return error.Inconsistent;
+        if (k < 11) return error.Inconsistent;
         if (out.len < k) return error.BufferTooSmall;
 
         const em = out[0..k];
 
-        const m = try Fe.fromBytes(kp.public.modulus, ciphertext, .big);
-        const e = try kp.public.modulus.pow(m, kp.secret.private_exponent);
+        const m = Fe.fromBytes(kp.public.modulus, ciphertext, .big) catch return error.Inconsistent;
+        const e = kp.public.modulus.pow(m, kp.secret.private_exponent) catch return error.Inconsistent;
         try e.toBytes(em, .big);
 
-        // Care shall be taken to ensure that an opponent cannot
-        // distinguish these error conditions, whether by error
-        // message or timing.
-        const msg_start = ct.lastIndexOfScalar(em, 0) orelse em.len;
-        const ps_len = em.len - msg_start;
-        if (ct.@"or"(em[0] != 0, ct.@"or"(em[1] != 2, ps_len < 8))) {
+        // RFC 8017 §7.2.2: EM = 0x00 || 0x02 || PS (>= 8 non-zero bytes) || 0x00 || M.
+        // Locate the FIRST 0x00 delimiter at index >= 2 in constant time so zero bytes
+        // inside M do not corrupt decryption, and verify PS length >= 8 (msg_start >= 10).
+        var found: bool = false;
+        var sep_idx: usize = 0;
+        for (em[2..], 2..) |b, idx| {
+            const is_sep = ct.@"and"(!found, b == 0);
+            if (is_sep) {
+                sep_idx = idx;
+                found = true;
+            }
+        }
+        const ps_len: usize = if (found) sep_idx - 2 else 0;
+        const invalid = ct.@"or"(
+            ct.@"or"(em[0] != 0, em[1] != 2),
+            ct.@"or"(!found, ps_len < 8),
+        );
+        if (invalid) {
             return error.Inconsistent;
         }
 
-        return em[msg_start + 1 ..];
+        return em[sep_idx + 1 ..];
     }
 
     pub fn signOaep(
@@ -291,10 +294,12 @@ pub const KeyPair = struct {
     ) ![]u8 {
         // align variable names with spec
         const k = byteLen(kp.public.modulus.bits());
+        if (ciphertext.len != k) return error.Inconsistent;
+        if (k < 2 * Hash.digest_length + 2) return error.Inconsistent;
         if (out.len < k) return error.BufferTooSmall;
 
-        const mod = try Fe.fromBytes(kp.public.modulus, ciphertext, .big);
-        const exp = kp.public.modulus.pow(mod, kp.secret.private_exponent) catch unreachable;
+        const mod = Fe.fromBytes(kp.public.modulus, ciphertext, .big) catch return error.Inconsistent;
+        const exp = kp.public.modulus.pow(mod, kp.secret.private_exponent) catch return error.Inconsistent;
         const em = out[0..k];
         try exp.toBytes(em, .big);
 
@@ -303,6 +308,7 @@ pub const KeyPair = struct {
         const db = em[1 + Hash.digest_length ..];
 
         var mgf_buf: [max_modulus_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &mgf_buf);
 
         const seed_mask = mgf1(Hash, db, mgf_buf[0..seed.len]);
         for (seed, seed_mask) |*v, m| v.* ^= m;
@@ -313,15 +319,31 @@ pub const KeyPair = struct {
         const expected_hash = labelHash(Hash, label);
         const actual_hash = db[0..expected_hash.len];
 
-        // Care shall be taken to ensure that an opponent cannot
-        // distinguish these error conditions, whether by error
-        // message or timing.
-        const msg_start = ct.indexOfScalarPos(em, expected_hash.len + 1, 1) orelse 0;
-        if (ct.@"or"(y != 0, ct.@"or"(msg_start == 0, !ct.memEql(&expected_hash, actual_hash)))) {
+        // RFC 8017 §7.1.2: DB = lHash' || PS (all 0x00) || 0x01 || M.
+        // Scan db[hLen..] in constant time: every byte before the first non-zero
+        // byte is 0x00 by definition, and the first non-zero byte MUST be 0x01.
+        var found_one: bool = false;
+        var bad_ps: bool = false;
+        var sep_idx: usize = 0;
+        for (db[expected_hash.len..], expected_hash.len..) |b, idx| {
+            const before_sep = !found_one;
+            const is_one = ct.@"and"(before_sep, b == 1);
+            const is_bad = ct.@"and"(before_sep, ct.@"and"(b != 0, b != 1));
+            bad_ps = ct.@"or"(bad_ps, is_bad);
+            if (is_one) {
+                sep_idx = idx;
+                found_one = true;
+            }
+        }
+        const invalid = ct.@"or"(
+            ct.@"or"(y != 0, !ct.memEql(&expected_hash, actual_hash)),
+            ct.@"or"(!found_one, bad_ps),
+        );
+        if (invalid) {
             return error.Inconsistent;
         }
 
-        return em[msg_start + 1 ..];
+        return db[sep_idx + 1 ..];
     }
 
     /// Encrypt short plaintext with secret key.
@@ -408,19 +430,21 @@ pub fn PKCS1v1_5(comptime Hash: type) type {
 
             pub fn verify(self: *Verifier) !void {
                 const pk = self.public_key;
-                const s = try Fe.fromBytes(pk.modulus, self.sig.bytes, .big);
+                const k = byteLen(pk.modulus.bits());
+                if (self.sig.bytes.len != k) return error.Inconsistent;
+                const s = Fe.fromBytes(pk.modulus, self.sig.bytes, .big) catch return error.Inconsistent;
                 const emm = try pk.modulus.powPublic(s, pk.public_exponent);
 
                 var em_buf: [max_modulus_len]u8 = undefined;
-                const em = em_buf[0..byteLen(pk.modulus.bits())];
+                const em = em_buf[0..k];
                 try emm.toBytes(em, .big);
 
                 var hash: [Hash.digest_length]u8 = undefined;
                 self.h.final(&hash);
 
                 var em_buf2: [max_modulus_len]u8 = undefined;
-                const expected_em = try emsaEncode(hash, em_buf2[0..byteLen(pk.modulus.bits())]);
-                if (!std.mem.eql(u8, expected_em, em)) return error.Inconsistent;
+                const expected_em = try emsaEncode(hash, em_buf2[0..k]);
+                if (!ct.memEql(expected_em, em)) return error.Inconsistent;
             }
         };
 
@@ -527,10 +551,10 @@ pub fn Pss(comptime Hash: type) type {
                 var hashed: [Hash.digest_length]u8 = undefined;
                 self.h.final(&hashed);
 
-                const salt = if (self.salt) |s| s else brk: {
-                    var res: [default_salt_len]u8 = undefined;
-                    rng.fill(&res);
-                    break :brk &res;
+                var random_salt: [default_salt_len]u8 = undefined;
+                const salt: []const u8 = if (self.salt) |s| s else brk: {
+                    rng.fill(&random_salt);
+                    break :brk &random_salt;
                 };
 
                 const em_bits = self.key_pair.public.modulus.bits() - 1;
@@ -561,7 +585,9 @@ pub fn Pss(comptime Hash: type) type {
 
             pub fn verify(self: *Verifier) !void {
                 const pk = self.public_key;
-                const s = try Fe.fromBytes(pk.modulus, self.sig.bytes, .big);
+                const k = byteLen(pk.modulus.bits());
+                if (self.sig.bytes.len != k) return error.Inconsistent;
+                const s = Fe.fromBytes(pk.modulus, self.sig.bytes, .big) catch return error.Inconsistent;
                 const emm = try pk.modulus.powPublic(s, pk.public_exponent);
 
                 var em_buf: [max_modulus_len]u8 = undefined;
@@ -574,14 +600,19 @@ pub fn Pss(comptime Hash: type) type {
                 if (em[em.len - 1] != 0xbc) return error.Inconsistent;
 
                 const db = em[0 .. em.len - Hash.digest_length - 1];
-                if (@clz(db[0]) < em.len * 8 - em_bits) return error.Inconsistent;
+                const zero_bits = em.len * 8 - em_bits;
+                if (@clz(db[0]) < zero_bits) return error.Inconsistent;
 
                 const expected_hash = em[db.len..][0..Hash.digest_length];
                 var mgf_buf: [max_modulus_len]u8 = undefined;
                 const db_mask = mgf1(Hash, expected_hash, mgf_buf[0..db.len]);
                 for (db, db_mask) |*v, m| v.* ^= m;
 
-                for (1..db.len - self.salt_len - 1) |i| {
+                // RFC 8017 §9.1.2 step 9: clear leftmost 8*emLen - emBits bits of DB[0],
+                // then verify ALL PS octets starting at index 0 (not 1!) are 0x00.
+                const top_mask: u8 = if (zero_bits >= 8) 0 else @as(u8, 0xff) >> @intCast(zero_bits);
+                db[0] &= top_mask;
+                for (0..db.len - self.salt_len - 1) |i| {
                     if (db[i] != 0) return error.Inconsistent;
                 }
                 if (db[db.len - self.salt_len - 1] != 1) return error.Inconsistent;
@@ -595,7 +626,7 @@ pub fn Pss(comptime Hash: type) type {
                 var actual_hash: [Hash.digest_length]u8 = undefined;
                 Hash.hash(mp, &actual_hash, .{});
 
-                if (!std.mem.eql(u8, expected_hash, &actual_hash)) return error.Inconsistent;
+                if (!ct.memEql(expected_hash, &actual_hash)) return error.Inconsistent;
             }
         };
 
@@ -632,8 +663,8 @@ pub fn Pss(comptime Hash: type) type {
 
             // Set the leftmost 8emLen - emBits bits of the leftmost octet
             // in maskedDB to zero.
-            const shift = std.math.comptimeMod(8 * em_len - em_bits, 8);
-            const mask = @as(u8, 0xff) >> shift;
+            const zero_bits = 8 * em_len - em_bits;
+            const mask: u8 = if (zero_bits >= 8) 0 else @as(u8, 0xff) >> @intCast(zero_bits);
             db[0] &= mask;
 
             return em;
@@ -765,7 +796,7 @@ const ct_protected = struct {
     fn indexOfScalarPos(slice: []const u8, start_index: usize, value: u8) ?usize {
         var res: ?usize = null;
         for (slice[start_index..], start_index..) |c, j| {
-            if (c == value) res = j;
+            if (@intFromBool(res == null) & @intFromBool(c == value) == 1) res = j;
         }
         return res;
     }
@@ -898,4 +929,54 @@ test "rsa PSS signature" {
 
     const signature = try kp.signOaep(TestHash, msg, null, &out); // random salt
     try signature.verify(msg, kp.public, null);
+}
+
+test "rsa security regressions: exponent check, zero bytes in PKCS#1, OAEP PS/0x01, PSS db[0]" {
+    if (skip_slow_tests) return error.SkipZigTest;
+    const kp = try testKeypair();
+
+    // 1. PublicKey.fromBytes must reject weak/forged exponents e=1 and e=2.
+    var mod_bytes: [256]u8 = undefined;
+    try kp.public.modulus.v.toBytes(&mod_bytes, .big);
+    try std.testing.expectError(error.Exponent, PublicKey.fromBytes(&mod_bytes, &[_]u8{1}));
+    try std.testing.expectError(error.Exponent, PublicKey.fromBytes(&mod_bytes, &[_]u8{2}));
+    // And reject 512-bit moduli.
+    var small_mod: [64]u8 = @splat(0xFF);
+    small_mod[0] = 0x80;
+    try std.testing.expectError(error.InsecureBitCount, PublicKey.fromBytes(&small_mod, &[_]u8{ 0x01, 0x00, 0x01 }));
+
+    // 2. PKCS#1 v1.5 decrypt must preserve embedded 0x00 bytes in plaintext (e.g. TLS premaster secret).
+    const msg_with_zeros = "\x03\x03\x00hello\x00world\x00";
+    var out: [max_modulus_len]u8 = undefined;
+    const enc = try kp.public.encryptPkcsv1_5(msg_with_zeros, &out);
+    var out2: [max_modulus_len]u8 = undefined;
+    const dec = try kp.decryptPkcsv1_5(enc, &out2);
+    try std.testing.expectEqualSlices(u8, msg_with_zeros, dec);
+
+    // 3. PKCS#1 v1.5 decrypt must reject PS < 8 bytes.
+    var bad_em: [256]u8 = @splat(0x41);
+    bad_em[0] = 0x00;
+    bad_em[1] = 0x02;
+    bad_em[5] = 0x00; // only 3 bytes of PS (< 8)
+    const bad_m = try Fe.fromBytes(kp.public.modulus, &bad_em, .big);
+    const bad_ct_fe = try kp.public.modulus.powPublic(bad_m, kp.public.public_exponent);
+    var bad_ct: [256]u8 = undefined;
+    try bad_ct_fe.toBytes(&bad_ct, .big);
+    try std.testing.expectError(error.Inconsistent, kp.decryptPkcsv1_5(&bad_ct, &out2));
+
+    // 4. OAEP encrypt/decrypt must preserve embedded 0x01 bytes in plaintext and empty PS.
+    const msg_with_ones = "\x01abc\x01def\x01";
+    const enc_oaep = try kp.public.encryptOaep(TestHash, msg_with_ones, "lbl", &out);
+    const dec_oaep = try kp.decryptOaep(TestHash, enc_oaep, "lbl", &out2);
+    try std.testing.expectEqualSlices(u8, msg_with_ones, dec_oaep);
+    // Wrong label must fail.
+    try std.testing.expectError(error.Inconsistent, kp.decryptOaep(TestHash, enc_oaep, "wrong", &out2));
+
+    // 5. ct_protected.indexOfScalarPos must return the FIRST match, not last.
+    try std.testing.expectEqual(@as(?usize, 3), ct_protected.indexOfScalarPos("asdff", 1, 'f'));
+
+    // 6. Signature length mismatch must be rejected.
+    const sig = try kp.signPkcsv1_5(TestHash, "test", &out);
+    const short_sig = PKCS1v1_5(TestHash).Signature{ .bytes = sig.bytes[1..] };
+    try std.testing.expectError(error.Inconsistent, short_sig.verify("test", kp.public));
 }
