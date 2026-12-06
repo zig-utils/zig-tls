@@ -902,11 +902,15 @@ pub const Handshake = struct {
                 .application_data => {
                     if (rec.buffer.len > h.decrypt_buf.len) return error.TlsCipherNoSpaceLeft;
                     @memcpy(h.decrypt_buf[0..rec.buffer.len], rec.buffer);
-                    const cleartext = try h.cipher.decryptRecordInPlace(h.decrypt_buf[0..rec.buffer.len]);
+                    const inner_type, const cleartext = try h.cipher.decryptRecordInPlaceTyped(h.decrypt_buf[0..rec.buffer.len]);
+                    if (inner_type == .alert) {
+                        var ad = record.Decoder.init(.alert, cleartext);
+                        return ad.raiseAlert();
+                    }
+                    if (inner_type != .handshake) return error.TlsUnexpectedMessage;
 
                     var cleartext_off: usize = 0;
                     var d = record.Decoder.init(.handshake, cleartext[cleartext_off..]);
-                    try d.expectContentType(.handshake);
                     while (!d.eof()) {
                         const transcript_start = cleartext_off;
                         const handshake_type = try d.decode(proto.Handshake);

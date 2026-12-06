@@ -160,9 +160,12 @@ pub const Options = struct {
             }
 
             /// Obfuscated age for pre shared extension in client hello message when
-            /// using this ticket.
+            /// using this ticket. Clamps clock skew so backward wall-clock jumps
+            /// or stale tickets never overflow `@intCast`.
             pub fn obfuscatedAge(t: Ticket) u32 {
-                const age: u32 = @intCast(getMilliTimestamp() - t.created_at);
+                const delta = getMilliTimestamp() - t.created_at;
+                const clamped: i64 = @min(@max(delta, 0), std.math.maxInt(u32));
+                const age: u32 = @intCast(clamped);
                 return t.age_add +% age;
             }
         };
@@ -906,12 +909,16 @@ pub const Handshake = struct {
                 .application_data => {
                     if (rec.buffer.len > h.decrypt_buf.len) return error.TlsCipherNoSpaceLeft;
                     @memcpy(h.decrypt_buf[0..rec.buffer.len], rec.buffer);
-                    const cleartext = try h.cipher.decryptRecordInPlace(h.decrypt_buf[0..rec.buffer.len]);
+                    const inner_type, const cleartext = try h.cipher.decryptRecordInPlaceTyped(h.decrypt_buf[0..rec.buffer.len]);
+                    if (inner_type == .alert) {
+                        var ad = record.Decoder.init(.alert, cleartext);
+                        return ad.raiseAlert();
+                    }
+                    if (inner_type != .handshake) return error.TlsUnexpectedMessage;
                     h.max_server_cleartext_len = @max(h.max_server_cleartext_len, cleartext.len);
 
                     var cleartext_off: usize = 0;
                     var d = record.Decoder.init(.handshake, cleartext[cleartext_off..]);
-                    try d.expectContentType(.handshake);
                     while (!d.eof()) {
                         const transcript_start = cleartext_off;
                         const handshake_type = try d.decode(proto.Handshake);
@@ -975,6 +982,10 @@ pub const Handshake = struct {
                         d = record.Decoder.init(.handshake, cleartext[cleartext_off..]);
                     }
                 },
+                .alert => {
+                    var ad = record.Decoder.init(.alert, rec.payload);
+                    return ad.raiseAlert();
+                },
                 else => return error.TlsUnexpectedMessage,
             }
         }
@@ -982,18 +993,16 @@ pub const Handshake = struct {
 
     fn verifyCertificateSignatureTls12(h: *Self) !void {
         if (h.cipher_suite.keyExchange() != .ecdhe) return;
-        const verify_bytes = brk: {
-            var buffer: [h.server_pub_key_buf.len + 128]u8 = undefined;
-            var w = Io.Writer.fixed(&buffer);
-            try w.writeAll(&h.client_random);
-            try w.writeAll(&h.server_random);
-            try w.writeByte(@backingInt(proto.Curve.named_curve));
-            try w.writeInt(u16, @backingInt(h.named_group.?), .big);
-            try w.writeByte(@intCast(h.server_pub_key.len));
-            try w.writeAll(h.server_pub_key);
-            break :brk w.buffered();
-        };
-        try h.cert.verifySignature(verify_bytes);
+        const ng = h.named_group orelse return error.TlsUnexpectedMessage;
+        var buffer: [h.server_pub_key_buf.len + 128]u8 = undefined;
+        var w = Io.Writer.fixed(&buffer);
+        try w.writeAll(&h.client_random);
+        try w.writeAll(&h.server_random);
+        try w.writeByte(@backingInt(proto.Curve.named_curve));
+        try w.writeInt(u16, @backingInt(ng), .big);
+        try w.writeByte(@intCast(h.server_pub_key.len));
+        try w.writeAll(h.server_pub_key);
+        try h.cert.verifySignature(w.buffered());
     }
 
     /// Create client key exchange, change cipher spec and handshake

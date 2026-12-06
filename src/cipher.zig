@@ -234,12 +234,18 @@ pub const Cipher = union(CipherSuite) {
 
     /// TLS 1.3 application record decrypt with in-place payload (see `Aead13Type.decryptRecordInPlace`).
     pub fn decryptRecordInPlace(c: *Cipher, record_buf: []u8) ![]const u8 {
+        _, const content = try c.decryptRecordInPlaceTyped(record_buf);
+        return content;
+    }
+
+    /// TLS 1.3 record decrypt in-place returning both the inner ContentType and payload.
+    pub fn decryptRecordInPlaceTyped(c: *Cipher, record_buf: []u8) !struct { proto.ContentType, []const u8 } {
         return switch (c.*) {
             inline .AES_128_GCM_SHA256,
             .AES_256_GCM_SHA384,
             .CHACHA20_POLY1305_SHA256,
             .AEGIS_128L_SHA256,
-            => |*f| try f.decryptRecordInPlace(record_buf),
+            => |*f| try f.decryptRecordInPlaceTyped(record_buf),
             else => return error.TlsUnexpectedMessage,
         };
     }
@@ -769,6 +775,12 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
 
         /// Decrypt a full TLS 1.3 record buffer in place (header + payload).
         pub fn decryptRecordInPlace(self: *Self, record_buf: []u8) ![]const u8 {
+            _, const content = try self.decryptRecordInPlaceTyped(record_buf);
+            return content;
+        }
+
+        /// Decrypt a full TLS 1.3 record buffer in place, returning both inner ContentType and content.
+        pub fn decryptRecordInPlaceTyped(self: *Self, record_buf: []u8) !struct { proto.ContentType, []const u8 } {
             if (self.decrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const overhead = auth_tag_len + 1;
             if (record_buf.len < record.header_len) return error.TlsDecodeError;
@@ -789,8 +801,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
                 AeadType.decrypt(ciphertext, ciphertext, auth_tag.*, ad, iv, self.decrypt_key) catch return error.TlsBadRecordMac;
             }
             self.decrypt_seq += 1;
-            _, const content = try decodeInnerPlaintext(ciphertext);
-            return content;
+            return try decodeInnerPlaintext(ciphertext);
         }
     };
 }
