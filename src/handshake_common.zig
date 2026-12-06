@@ -641,34 +641,24 @@ fn bundleContainsCertDer(bundle: Certificate.Bundle, bytes_index: u32, der: []co
 }
 
 const prewarm_trusted_max = 32;
-const leaf_der_prefix_len = 16;
 
-fn cacheLeafDerPrefix(h: *CertificateParser, der: []const u8) void {
-    const n = @min(leaf_der_prefix_len, der.len);
-    @memcpy(h.cached_leaf_der_prefix[0..n], der[0..n]);
-    h.cached_leaf_der_prefix_len = @intCast(n);
+fn leafSha256(der: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash(der, &digest, .{});
+    return digest;
 }
 
-fn leafWyhash(h: *const CertificateParser, der: []const u8) u64 {
-    if (h.cached_leaf_ready and der.len == h.cached_leaf_der_len and h.cached_leaf_der_prefix_len > 0) {
-        const n = h.cached_leaf_der_prefix_len;
-        if (der.len >= n and mem.eql(u8, der[0..n], h.cached_leaf_der_prefix[0..n])) {
-            return h.cached_leaf_hash;
-        }
-    }
-    return std.hash.Wyhash.hash(0, der);
-}
-
-fn findTrustedCertDer(h: *const CertificateParser, der: []const u8, leaf_hash: u64) ?u32 {
+fn findTrustedCertDer(h: *const CertificateParser, der: []const u8, leaf_digest: *const [32]u8) ?u32 {
     const der_len: u32 = @intCast(der.len);
-    if (h.cached_leaf_ready and der_len == h.cached_leaf_der_len and leaf_hash == h.cached_leaf_hash) {
-        if (h.cached_trusted_bytes_index) |idx| return idx;
-        for (h.prewarmed_trusted.entries[0..h.prewarmed_trusted.count]) |entry| {
-            if (entry.der_len == der_len and entry.hash == leaf_hash) return entry.bytes_index;
+    if (h.cached_leaf_ready and der_len == h.cached_leaf_der_len and
+        mem.eql(u8, leaf_digest, &h.cached_leaf_sha256))
+    {
+        if (h.cached_trusted_bytes_index) |idx| {
+            if (bundleContainsCertDer(h.root_ca, idx, der)) return idx;
         }
     }
     for (h.prewarmed_trusted.entries[0..h.prewarmed_trusted.count]) |entry| {
-        if (entry.der_len == der_len and entry.hash == leaf_hash and
+        if (entry.der_len == der_len and mem.eql(u8, leaf_digest, &entry.sha256) and
             bundleContainsCertDer(h.root_ca, entry.bytes_index, der))
         {
             return entry.bytes_index;
@@ -735,34 +725,45 @@ pub const CertificateParser = struct {
     request_ocsp: bool = false,
     now_sec: i64 = 0,
 
-    /// Reused across handshakes when the server sends the same leaf certificate.
-    cached_leaf_hash: u64 = 0,
+    /// Reused across handshakes when the server sends the exact same leaf certificate
+    /// (verified via full SHA-256 digest and exact DER length).
+    cached_leaf_sha256: [32]u8 = @splat(0),
     cached_host_ok: bool = false,
     cached_leaf_ready: bool = false,
     cached_not_before: u64 = 0,
     cached_not_after: u64 = 0,
     cached_leaf_der_len: u32 = 0,
-    cached_leaf_der_prefix: [16]u8 = undefined,
-    cached_leaf_der_prefix_len: u8 = 0,
     cached_trusted_bytes_index: ?u32 = null,
     prewarmed_trusted: struct {
         count: u8 = 0,
         entries: [prewarm_trusted_max]struct {
-            hash: u64,
+            sha256: [32]u8,
             der_len: u32,
             bytes_index: u32,
         } = undefined,
     } = .{},
 
+    fn clearCachedPublicKeys(h: *CertificateParser) void {
+        h.ecdsa_p256_pk = null;
+        h.ecdsa_p256_mul_pc = null;
+        if (h.owned_ecdsa_p256_w7_table) |w7| {
+            if (h.table_allocator) |alloc| ecdsa_p256.W7Table.deinit(alloc, w7);
+            h.owned_ecdsa_p256_w7_table = null;
+        }
+        h.ecdsa_p384_pk = null;
+        h.ed25519_pk = null;
+        h.rsa_pk = null;
+    }
+
     fn indexPrewarmedTrusted(h: *CertificateParser, bytes_index: u32, der: []const u8) void {
         const der_len: u32 = @intCast(der.len);
-        const hash = std.hash.Wyhash.hash(0, der);
+        const digest = leafSha256(der);
         for (h.prewarmed_trusted.entries[0..h.prewarmed_trusted.count]) |entry| {
-            if (entry.bytes_index == bytes_index and entry.der_len == der_len and entry.hash == hash) return;
+            if (entry.bytes_index == bytes_index and entry.der_len == der_len and mem.eql(u8, &entry.sha256, &digest)) return;
         }
         if (h.prewarmed_trusted.count >= prewarm_trusted_max) return;
         h.prewarmed_trusted.entries[h.prewarmed_trusted.count] = .{
-            .hash = hash,
+            .sha256 = digest,
             .der_len = der_len,
             .bytes_index = bytes_index,
         };
@@ -774,12 +775,12 @@ pub const CertificateParser = struct {
             try subject.verifyHostName(h.host);
             h.cached_host_ok = true;
         }
+        h.clearCachedPublicKeys();
         h.pub_key = try dupe(&h.pub_key_buf, subject.pubKey());
         h.pub_key_algo = subject.pub_key_algo;
         try h.cacheParsedPublicKey();
-        h.cached_leaf_hash = std.hash.Wyhash.hash(0, der);
+        h.cached_leaf_sha256 = leafSha256(der);
         h.cached_leaf_der_len = @intCast(der.len);
-        cacheLeafDerPrefix(h, der);
         h.cached_not_before = subject.validity.not_before;
         h.cached_not_after = subject.validity.not_after;
         h.indexPrewarmedTrusted(bytes_index, der);
@@ -833,30 +834,35 @@ pub const CertificateParser = struct {
         }
         const certs_len = try d.decode(u24);
         const start_idx = d.idx;
-        if (d.idx - start_idx >= certs_len) return error.TlsDecodeError;
+        if (certs_len == 0 or start_idx + certs_len > d.payload.len) return error.TlsDecodeError;
 
         const crt_len = try d.decode(u24);
         const crt = try d.slice(crt_len);
         if (tls_version == .tls_1_3) {
             try d.skip(try d.decode(u16));
         }
+        if (d.idx > start_idx + certs_len) return error.TlsDecodeError;
         d.idx = start_idx + certs_len;
 
-        const leaf_hash = leafWyhash(h, crt);
-        if (h.cached_leaf_ready and crt.len == h.cached_leaf_der_len and leaf_hash == h.cached_leaf_hash) {
+        const leaf_digest = leafSha256(crt);
+        if (h.cached_leaf_ready and crt.len == h.cached_leaf_der_len and
+            mem.eql(u8, &leaf_digest, &h.cached_leaf_sha256))
+        {
             return;
         }
 
         const entry: Certificate = .{ .buffer = crt, .index = 0 };
         const subject = try entry.parse();
+        h.clearCachedPublicKeys();
         h.pub_key = try dupe(&h.pub_key_buf, subject.pubKey());
         h.pub_key_algo = subject.pub_key_algo;
         try h.cacheParsedPublicKey();
-        h.cached_leaf_hash = leaf_hash;
+        h.cached_leaf_sha256 = leaf_digest;
         h.cached_leaf_der_len = @intCast(crt.len);
-        cacheLeafDerPrefix(h, crt);
         h.cached_not_before = subject.validity.not_before;
         h.cached_not_after = subject.validity.not_after;
+        h.cached_host_ok = false;
+        h.cached_trusted_bytes_index = null;
         h.cached_leaf_ready = true;
     }
 
@@ -865,25 +871,32 @@ pub const CertificateParser = struct {
         d: *record.Decoder,
         tls_version: proto.Version,
     ) !bool {
-        if (h.skip_verify or !h.cached_leaf_ready or h.cached_trusted_bytes_index == null) return false;
+        // Never skip full parsing when OCSP staple validation is requested.
+        if (h.skip_verify or h.request_ocsp or !h.cached_leaf_ready) return false;
+        const trusted_idx = h.cached_trusted_bytes_index orelse return false;
         if (h.host.len > 0 and !h.cached_host_ok) return false;
 
+        const saved_idx = d.idx;
         if (tls_version == .tls_1_3) {
             const request_context = try d.decode(u8);
             if (request_context != 0) return error.TlsIllegalParameter;
         }
         const certs_len = try d.decode(u24);
         const start_idx = d.idx;
-        if (d.idx + certs_len > d.payload.len) return error.TlsDecodeError;
+        if (certs_len == 0 or start_idx + certs_len > d.payload.len) return error.TlsDecodeError;
 
         const crt_len = try d.decode(u24);
         const crt = try d.slice(crt_len);
         if (tls_version == .tls_1_3) {
             try d.skip(try d.decode(u16));
         }
-        const leaf_hash = leafWyhash(h, crt);
-        if (crt.len != h.cached_leaf_der_len or leaf_hash != h.cached_leaf_hash) {
-            d.idx = start_idx;
+        if (d.idx > start_idx + certs_len) return error.TlsDecodeError;
+        const leaf_digest = leafSha256(crt);
+        if (crt.len != h.cached_leaf_der_len or
+            !mem.eql(u8, &leaf_digest, &h.cached_leaf_sha256) or
+            !bundleContainsCertDer(h.root_ca, trusted_idx, crt))
+        {
+            d.idx = saved_idx;
             return false;
         }
         try checkCertValidityCached(h);
@@ -927,6 +940,7 @@ pub const CertificateParser = struct {
         var leaf_issuer_der: ?[]const u8 = null;
         const certs_len = try d.decode(u24);
         const start_idx = d.idx;
+        if (start_idx + certs_len > d.payload.len) return error.TlsDecodeError;
         while (d.idx - start_idx < certs_len) {
             const crt_len = try d.decode(u24);
             const crt = try d.slice(crt_len);
@@ -940,13 +954,14 @@ pub const CertificateParser = struct {
             if (trust_chain_established)
                 continue;
 
-            const leaf_hash = leafWyhash(h, crt);
-            const trusted_index = if (!h.skip_verify) findTrustedCertDer(h, crt, leaf_hash) else null;
+            const leaf_digest = leafSha256(crt);
+            const trusted_index = if (!h.skip_verify) findTrustedCertDer(h, crt, &leaf_digest) else null;
             const reuse_leaf = h.cached_leaf_ready and
                 crt.len == h.cached_leaf_der_len and
-                leaf_hash == h.cached_leaf_hash;
+                mem.eql(u8, &leaf_digest, &h.cached_leaf_sha256);
 
             if (last_cert == null and reuse_leaf and trusted_index != null) {
+                leaf_der_for_ocsp = crt;
                 if (!h.skip_verify) {
                     try checkCertValidityCached(h);
                     trust_chain_established = true;
@@ -969,23 +984,25 @@ pub const CertificateParser = struct {
             } else { // first certificate
                 leaf_der_for_ocsp = crt;
                 if (!h.skip_verify and h.host.len > 0) {
-                    if (!(h.cached_host_ok and leaf_hash == h.cached_leaf_hash)) {
+                    if (!(h.cached_host_ok and reuse_leaf)) {
                         try subject.verifyHostName(h.host);
                         h.cached_host_ok = true;
                     }
                 }
                 if (!reuse_leaf) {
+                    h.clearCachedPublicKeys();
                     h.pub_key = try dupe(&h.pub_key_buf, subject.pubKey());
                     h.pub_key_algo = subject.pub_key_algo;
                     try h.cacheParsedPublicKey();
-                    h.cached_leaf_hash = leaf_hash;
+                    h.cached_leaf_sha256 = leaf_digest;
                     h.cached_leaf_der_len = @intCast(crt.len);
-                    cacheLeafDerPrefix(h, crt);
                     h.cached_not_before = subject.validity.not_before;
                     h.cached_not_after = subject.validity.not_after;
                     if (trusted_index) |idx| {
                         h.indexPrewarmedTrusted(idx, crt);
                         h.cached_trusted_bytes_index = idx;
+                    } else {
+                        h.cached_trusted_bytes_index = null;
                     }
                     h.cached_leaf_ready = true;
                 }
@@ -1646,4 +1663,62 @@ test "DhKeyPair.x25519" {
     );
     var kp = try DhKeyPair.init(seed, &.{.x25519});
     try testing.expectEqualSlices(u8, expected, try kp.sharedKey(.x25519, server_pub_key));
+}
+
+test "CertificateParser rejects same-prefix spoofed leaf and enforces OCSP on cached leaf" {
+    const cert_pem =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBfDCCASOgAwIBAgIUQLqOnCo7H/bJUF1Szr+llCjaUDQwCgYIKoZIzj0EAwIw
+        \\FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDYwODE2NDI0NVoXDTM2MDYwNTE2
+        \\NDI0NVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+        \\AQcDQgAEn33K13S5Q8LcxDFMdsmKOFszNXyW7wOyxZfvDxbpa0k5uuzT9ex4G20Q
+        \\q0dJ3jaRBz8MMglQClooPnY3Z3iNJKNTMFEwHQYDVR0OBBYEFKCBVZdchts7bXZB
+        \\ZWuL8eNAdz/YMB8GA1UdIwQYMBaAFKCBVZdchts7bXZBZWuL8eNAdz/YMA8GA1Ud
+        \\EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgcbi5sqviAW6/cB5IceGx2aBG
+        \\mURelDq3gDVCXdGXhuoCIHgffOqfX89M1r8Hax8HY7MACM+wnevA7UDIurNdCUUU
+        \\-----END CERTIFICATE-----
+    ;
+    const key_pem =
+        \\-----BEGIN EC PRIVATE KEY-----
+        \\MHcCAQEEIKpmzT0Wdz4OucLI2ZaHsBjBsSLW4rqsmjMoDhmegFKdoAoGCCqGSM49
+        \\AwEHoUQDQgAEn33K13S5Q8LcxDFMdsmKOFszNXyW7wOyxZfvDxbpa0k5uuzT9ex4
+        \\G20Qq0dJ3jaRBz8MMglQClooPnY3Z3iNJA==
+        \\-----END EC PRIVATE KEY-----
+    ;
+    var pair = try CertKeyPair.fromPem(testing.allocator, cert_pem, key_pem);
+    defer pair.deinit(testing.allocator);
+
+    // Build a valid TLS 1.3 Certificate message body (without 4-byte handshake header).
+    const orig_der = pair.bundle.bytes.items;
+    var msg_buf: [2048]u8 = undefined;
+    var w = record.Writer.init(&msg_buf);
+    try w.byte(0); // request_context
+    try w.int(u24, 3 + orig_der.len + 2);
+    try w.int(u24, orig_der.len);
+    try w.slice(orig_der);
+    try w.int(u16, 0); // no extensions
+    const valid_body = w.buffered();
+
+    // 1. Prewarm the trusted leaf, then flip a signature byte AFTER byte 16
+    // (same 16-byte DER prefix and exact same length!). Previously leafWyhash
+    // treated this as a cache hit and skipped all verification!
+    var parser = CertificateParser{
+        .host = "localhost",
+        .root_ca = pair.bundle,
+    };
+    try parser.prewarmTrustedLeaf();
+    try testing.expect(parser.cached_leaf_ready);
+
+    var spoofed_buf: [2048]u8 = undefined;
+    @memcpy(spoofed_buf[0..valid_body.len], valid_body);
+    // Flip a byte inside the DER signature (well past byte 16 of the cert).
+    spoofed_buf[valid_body.len - 4] ^= 0xFF;
+    var d_spoof = record.Decoder.init(.handshake, spoofed_buf[0..valid_body.len]);
+    try testing.expectError(error.CertificateSignatureInvalid, parser.parseCertificate(&d_spoof, .tls_1_3));
+
+    // 2. With request_ocsp = true, even an exact cached trusted leaf MUST NOT skip
+    // OCSP staple validation.
+    parser.request_ocsp = true;
+    var d_ocsp = record.Decoder.init(.handshake, valid_body);
+    try testing.expectError(error.TlsBadCertificateStatusResponse, parser.parseCertificate(&d_ocsp, .tls_1_3));
 }

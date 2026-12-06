@@ -1539,16 +1539,15 @@ pub const NonBlock = struct {
             .output = undefined,
         };
         inner.initKeys(self.opt) catch unreachable;
-        inner.cert.cached_leaf_hash = cert_cache.cached_leaf_hash;
+        inner.cert.cached_leaf_sha256 = cert_cache.cached_leaf_sha256;
         inner.cert.cached_host_ok = cert_cache.cached_host_ok;
         inner.cert.cached_leaf_ready = cert_cache.cached_leaf_ready;
         inner.cert.cached_not_before = cert_cache.cached_not_before;
         inner.cert.cached_not_after = cert_cache.cached_not_after;
         inner.cert.cached_leaf_der_len = cert_cache.cached_leaf_der_len;
-        inner.cert.cached_leaf_der_prefix = cert_cache.cached_leaf_der_prefix;
-        inner.cert.cached_leaf_der_prefix_len = cert_cache.cached_leaf_der_prefix_len;
         inner.cert.cached_trusted_bytes_index = cert_cache.cached_trusted_bytes_index;
-        inner.cert.now_sec = cert_cache.now_sec;
+        // Intentionally leave inner.cert.now_sec = 0 so expiry is checked against
+        // fresh wall-clock time on every reset handshake.
         inner.cert.prewarmed_trusted = cert_cache.prewarmed_trusted;
         inner.cert.table_allocator = cert_cache.table_allocator;
         inner.cert.borrowed_ecdsa_p256_w7_table = cert_cache.borrowed_ecdsa_p256_w7_table;
