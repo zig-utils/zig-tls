@@ -156,6 +156,7 @@ pub const Handshake = struct {
     client_alpn_storage: [16]alpn.Protocol = undefined,
     client_alpn_protocols: []const alpn.Protocol = &.{},
     pending_ticket: ?session_ticket.Ticket = null,
+    ticket_psk_nonce: [session_ticket.nonce_length]u8 = undefined,
     resumption_master_secret: [48]u8 = undefined,
 
     cipher: Cipher = undefined,
@@ -334,6 +335,7 @@ pub const Handshake = struct {
         @memset(&h.resumption_master_secret, 0);
         @memcpy(h.resumption_master_secret[0..resumption_secret.len], resumption_secret);
         var master_secret: [48]u8 = @splat(0);
+        defer crypto.secureZero(u8, &master_secret);
         @memcpy(master_secret[0..resumption_secret.len], resumption_secret);
         const state: session_ticket.SessionState = .{
             .tls_version = h.tls_version,
@@ -342,7 +344,10 @@ pub const Handshake = struct {
             .master_secret = master_secret,
             .session_timeout_secs = tickets.session_timeout_secs,
         };
-        return try manager.issueTicket(allocator, state);
+        var ticket = try manager.issueTicket(allocator, state);
+        @memcpy(&h.ticket_psk_nonce, ticket.nonce);
+        ticket.nonce = &h.ticket_psk_nonce;
+        return ticket;
     }
 
     fn clientFlight1(h: *Self, opt: Options) !void {
