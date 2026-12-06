@@ -1066,7 +1066,7 @@ pub const Handshake = struct {
                 try appendMsg(&flight_buf, &flight_len, cert_hw.buffered());
                 h.transcript.update(flight_buf[0..flight_len]);
 
-                var cv_msg: [512]u8 = undefined;
+                var cv_msg: [528]u8 = undefined;
                 var cv_hw = record.Writer.init(&cv_msg);
                 try cb.makeCertificateVerify(&cv_hw);
                 try appendMsg(&flight_buf, &flight_len, cv_hw.buffered());

@@ -16,7 +16,11 @@ pub const StapleError = error{
 
 const sha1_rsa_oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05 };
 const sha256_rsa_oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b };
+const sha384_rsa_oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c };
+const sha512_rsa_oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d };
 const ecdsa_sha256_oid = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
+const ecdsa_sha384_oid = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03 };
+const ed25519_oid = [_]u8{ 0x2b, 0x65, 0x70 };
 const ext_key_usage_oid = [_]u8{ 0x55, 0x1d, 0x25 };
 const ocsp_signing_oid = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 };
 
@@ -208,10 +212,15 @@ fn extValueHasOid(ext_value: []const u8, oid: []const u8) bool {
 }
 
 fn parseAlgorithmIdentifier(d: *DerDecoder) ?[]const u8 {
-    _ = d.sequence() orelse return null;
+    const seq = d.sequence() orelse return null;
+    const seq_end = d.pos + seq.len;
     if (d.byte() != 0x06) return null;
     const oid_len = d.byte() orelse return null;
-    return d.slice(oid_len);
+    const oid = d.slice(oid_len) orelse return null;
+    if (d.pos > seq_end) return null;
+    // Skip any trailing AlgorithmIdentifier parameters (e.g., DER NULL on RSA OIDs).
+    d.pos = seq_end;
+    return oid;
 }
 
 fn parseBitString(d: *DerDecoder) ?[]const u8 {
@@ -254,6 +263,20 @@ fn verifyOcspSignature(tbs: []const u8, sig_oid: []const u8, sig: []const u8, re
         signature.verify(tbs, pk) catch return error.OcspBadSignature;
         return;
     }
+    if (std.mem.eql(u8, sig_oid, &sha384_rsa_oid)) {
+        if (parsed.pub_key_algo != .rsaEncryption) return error.OcspBadSignature;
+        const pk = rsa.PublicKey.fromDer(pub_key) catch return error.OcspBadSignature;
+        const signature = rsa.PKCS1v1_5(crypto.hash.sha2.Sha384).Signature{ .bytes = sig };
+        signature.verify(tbs, pk) catch return error.OcspBadSignature;
+        return;
+    }
+    if (std.mem.eql(u8, sig_oid, &sha512_rsa_oid)) {
+        if (parsed.pub_key_algo != .rsaEncryption) return error.OcspBadSignature;
+        const pk = rsa.PublicKey.fromDer(pub_key) catch return error.OcspBadSignature;
+        const signature = rsa.PKCS1v1_5(crypto.hash.sha2.Sha512).Signature{ .bytes = sig };
+        signature.verify(tbs, pk) catch return error.OcspBadSignature;
+        return;
+    }
 
     if (std.mem.eql(u8, sig_oid, &ecdsa_sha256_oid)) {
         if (parsed.pub_key_algo != .X9_62_id_ecPublicKey) return error.OcspBadSignature;
@@ -263,6 +286,29 @@ fn verifyOcspSignature(tbs: []const u8, sig_oid: []const u8, sig: []const u8, re
         var digest: [crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         crypto.hash.sha2.Sha256.hash(tbs, &digest, .{});
         ecdsa_p256.verifyPrehashed(signature, digest, key, null, null) catch return error.OcspBadSignature;
+        return;
+    }
+
+    if (std.mem.eql(u8, sig_oid, &ecdsa_sha384_oid)) {
+        if (parsed.pub_key_algo != .X9_62_id_ecPublicKey) return error.OcspBadSignature;
+        if (parsed.pub_key_algo.X9_62_id_ecPublicKey != .secp384r1) return error.OcspBadSignature;
+        const EcdsaP384 = crypto.sign.ecdsa.EcdsaP384Sha384;
+        const key = EcdsaP384.PublicKey.fromSec1(pub_key) catch return error.OcspBadSignature;
+        const signature = EcdsaP384.Signature.fromDer(sig) catch return error.OcspBadSignature;
+        var digest: [crypto.hash.sha2.Sha384.digest_length]u8 = undefined;
+        crypto.hash.sha2.Sha384.hash(tbs, &digest, .{});
+        signature.verifyPrehashed(digest, key) catch return error.OcspBadSignature;
+        return;
+    }
+
+    if (std.mem.eql(u8, sig_oid, &ed25519_oid)) {
+        if (parsed.pub_key_algo != .curveEd25519) return error.OcspBadSignature;
+        const Eddsa = crypto.sign.Ed25519;
+        if (pub_key.len != Eddsa.PublicKey.encoded_length) return error.OcspBadSignature;
+        if (sig.len != Eddsa.Signature.encoded_length) return error.OcspBadSignature;
+        const key = Eddsa.PublicKey.fromBytes(pub_key[0..Eddsa.PublicKey.encoded_length].*) catch return error.OcspBadSignature;
+        const signature = Eddsa.Signature.fromBytes(sig[0..Eddsa.Signature.encoded_length].*);
+        signature.verify(tbs, key) catch return error.OcspBadSignature;
         return;
     }
 
@@ -467,4 +513,67 @@ test "parseTls13StatusRequestExtension extracts staple" {
     const got = parseTls13StatusRequestExtension(ext[0..12]).?;
     try std.testing.expectEqual(@as(usize, 8), got.len);
     try std.testing.expectEqual(@as(u8, 0x30), got[0]);
+}
+
+test "verifyOcspSignature accepts ECDSA-P384 SHA384 and Ed25519 over TBS" {
+    const common = @import("handshake_common.zig");
+    const tbs = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x00 };
+
+    // P-384 OCSP responder
+    const p384_cert_pem =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBzzCCAVagAwIBAgIUZPL5nFeYL9KzUGcotCJIESOowSEwCgYIKoZIzj0EAwMw
+        \\FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwNjE2NTUyMloXDTQ2MTIwMTE2
+        \\NTUyMlowFDESMBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACID
+        \\YgAEQYskIn9SZszt0AHENGvXQyal/V/nEG02VsmIc5SvoT9ZQ6ufQcgijXK8Z6FO
+        \\CFeGndv/uHPdh7qebp0jRL1AfTC+TmjncwqbD8cusFC9/eBKrlXblEiwDfVA7DHl
+        \\+7Ylo2kwZzAdBgNVHQ4EFgQUHx82us0c3hNNLdWSZDmwV/8osKIwHwYDVR0jBBgw
+        \\FoAUHx82us0c3hNNLdWSZDmwV/8osKIwDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREE
+        \\DTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwMDZwAwZAIwZ0Yh6NHSLTat+hCA1g6V
+        \\LqjsE7YL9EFF+PW6F0gzJGNcWXwDPWE7825E9cNQ8Og7AjBWoxkd7WdUuuGRL4qd
+        \\1mMriMXO6IL+1z/WSA5Du1HbGVj1AtKjprTlg/nkeZmE1KA=
+        \\-----END CERTIFICATE-----
+    ;
+    const p384_key_pem =
+        \\-----BEGIN EC PRIVATE KEY-----
+        \\MIGkAgEBBDBWPsZikGxOkqzn6ednV4TZCFMpZIsRWGkI8ZqSwNj+VLbuSe52fayb
+        \\H19eVY3FaxygBwYFK4EEACKhZANiAARBiyQif1JmzO3QAcQ0a9dDJqX9X+cQbTZW
+        \\yYhzlK+hP1lDq59ByCKNcrxnoU4IV4ad2/+4c92Hup5unSNEvUB9ML5OaOdzCpsP
+        \\xy6wUL394EquVduUSLAN9UDsMeX7tiU=
+        \\-----END EC PRIVATE KEY-----
+    ;
+    var p384_pair = try common.CertKeyPair.fromPem(std.testing.allocator, p384_cert_pem, p384_key_pem);
+    defer p384_pair.deinit(std.testing.allocator);
+    const p384_kp = p384_pair.ecdsa_key_pair.?.ecdsa_secp384r1_sha384;
+    var p384_digest: [crypto.hash.sha2.Sha384.digest_length]u8 = undefined;
+    crypto.hash.sha2.Sha384.hash(&tbs, &p384_digest, .{});
+    const p384_sig = try p384_kp.signPrehashed(p384_digest, null);
+    var p384_sig_buf: [crypto.sign.ecdsa.EcdsaP384Sha384.Signature.der_encoded_length_max]u8 = undefined;
+    const p384_sig_der = p384_sig.toDer(&p384_sig_buf);
+    try verifyOcspSignature(&tbs, &ecdsa_sha384_oid, p384_sig_der, p384_pair.bundle.bytes.items);
+
+    // Ed25519 OCSP responder
+    const ed_cert_pem =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBUzCCAQWgAwIBAgIUZr+xRnFWdGc+oSUvydhqEtWsmsUwBQYDK2VwMBQxEjAQ
+        \\BgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMDYxNjU1MjJaFw00NjEyMDExNjU1MjJa
+        \\MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhAJCOGnAKBCbHSEajesQH
+        \\EUu3NwVdNRK9EpAOZmfJHVZLo2kwZzAdBgNVHQ4EFgQUkJyp2OpyavEXu0nMqvqp
+        \\dYkpO7kwHwYDVR0jBBgwFoAUkJyp2OpyavEXu0nMqvqpdYkpO7kwDwYDVR0TAQH/
+        \\BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwBQYDK2VwA0EAtvGZRsSuHOui
+        \\Kurt8mgK/UPr9nfsGQXALqy52/ZVBUVGr+4bw/Ltzqz/S3CanC+dDoFpOR8AxqYK
+        \\o6UIp2dmCA==
+        \\-----END CERTIFICATE-----
+    ;
+    const ed_key_pem =
+        \\-----BEGIN PRIVATE KEY-----
+        \\MC4CAQAwBQYDK2VwBCIEID+AkGxebtZrGEAj4UkSnhPaOavvKpsNQmjifYFz4CbY
+        \\-----END PRIVATE KEY-----
+    ;
+    var ed_pair = try common.CertKeyPair.fromPem(std.testing.allocator, ed_cert_pem, ed_key_pem);
+    defer ed_pair.deinit(std.testing.allocator);
+    const ed_kp = ed_pair.ed25519_key_pair.?;
+    const ed_sig = try ed_kp.sign(&tbs, null);
+    const ed_sig_bytes = ed_sig.toBytes();
+    try verifyOcspSignature(&tbs, &ed25519_oid, &ed_sig_bytes, ed_pair.bundle.bytes.items);
 }

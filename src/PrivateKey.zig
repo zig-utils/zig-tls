@@ -13,6 +13,7 @@ signature_scheme: proto.SignatureScheme,
 key: union {
     rsa: rsa.KeyPair,
     ecdsa: [max_ecdsa_key_len]u8,
+    ed25519: [std.crypto.sign.Ed25519.KeyPair.seed_length]u8,
 },
 
 const PrivateKey = @This();
@@ -21,6 +22,7 @@ pub fn fromFile(_: Allocator, file: std.Io.File) !PrivateKey {
     // Read file using posix since Zig 0.16 File.reader requires Io context
     const fd = file.handle;
     var buf: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
     var total: usize = 0;
     while (total < buf.len) {
         const n = std.posix.read(fd, buf[total..]) catch break;
@@ -37,12 +39,17 @@ pub fn parsePem(buf: []const u8) !PrivateKey {
     // required bytes:
     // 2412, 1821, 1236 for rsa 4096, 3072, 2048 bits size keys
     var decoded: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &decoded);
+    const upper = base64.calcSizeUpperBound(encoded.len);
+    if (upper > decoded.len) return error.InvalidEncoding;
     const n = try base64.decode(&decoded, encoded);
 
-    if (marker_version == 2) {
-        return try parseEcDer(decoded[0..n]);
-    }
-    return try parseDer(decoded[0..n]);
+    return switch (marker_version) {
+        1 => try parseDer(decoded[0..n]),
+        2 => try parseEcDer(decoded[0..n]),
+        3 => try parseRsaPkcs1Der(decoded[0..n]),
+        else => return error.InvalidEncoding,
+    };
 }
 
 fn findKey(buf: []const u8) !struct { usize, usize, usize } {
@@ -52,6 +59,7 @@ fn findKey(buf: []const u8) !struct { usize, usize, usize } {
     }{
         .{ .begin = "-----BEGIN PRIVATE KEY-----", .end = "-----END PRIVATE KEY-----" },
         .{ .begin = "-----BEGIN EC PRIVATE KEY-----", .end = "-----END EC PRIVATE KEY-----" },
+        .{ .begin = "-----BEGIN RSA PRIVATE KEY-----", .end = "-----END RSA PRIVATE KEY-----" },
     };
 
     for (markers, 1..) |marker, ver| {
@@ -64,6 +72,18 @@ fn findKey(buf: []const u8) !struct { usize, usize, usize } {
     return error.MissingEndMarker;
 }
 
+pub fn parseRsaPkcs1Der(bytes: []const u8) !PrivateKey {
+    const key_pair = try rsa.KeyPair.fromDer(bytes);
+    return .{
+        .signature_scheme = switch (key_pair.public.modulus.bits()) {
+            4096 => .rsa_pss_rsae_sha512,
+            3072 => .rsa_pss_rsae_sha384,
+            else => .rsa_pss_rsae_sha256,
+        },
+        .key = .{ .rsa = key_pair },
+    };
+}
+
 // ref: https://asn1js.eu/#MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBKFkVJCtU9FR6egz3yNxKBwXd86cFzMYqyGb8hRc1zVvLdw-So_2FBtITp6jzYmFShZANiAAQ-CH3a1R0V6dFlTK8Rs4M4egrpPtdta0osysO0Zl8mkBiDsTlvJNqeAp7L2ItHgFW8k_CfhgQT6iLDacNMhKC4XOV07r_ePD-mmkvqvRmzfOowHUoVRhCKrOTmF_J9Syc
 pub fn parseDer(buf: []const u8) !PrivateKey {
     const info = try der.Element.parse(buf, 0);
@@ -73,12 +93,12 @@ pub fn parseDer(buf: []const u8) !PrivateKey {
     const algo_cat = try der.Element.parse(buf, algo_seq.slice.start);
 
     const key_str = try der.Element.parse(buf, algo_seq.slice.end);
-    const key_seq = try der.Element.parse(buf, key_str.slice.start);
-    const key_int = try der.Element.parse(buf, key_seq.slice.start);
 
     const category = try Certificate.parseAlgorithmCategory(buf, algo_cat);
     switch (category) {
         .rsaEncryption => {
+            const key_seq = try der.Element.parse(buf, key_str.slice.start);
+            const key_int = try der.Element.parse(buf, key_seq.slice.start);
             const modulus = try der.Element.parse(buf, key_int.slice.end);
             const public_exponent = try der.Element.parse(buf, modulus.slice.end);
             const private_exponent = try der.Element.parse(buf, public_exponent.slice.end);
@@ -97,15 +117,28 @@ pub fn parseDer(buf: []const u8) !PrivateKey {
             };
         },
         .X9_62_id_ecPublicKey => {
+            const key_seq = try der.Element.parse(buf, key_str.slice.start);
+            const key_int = try der.Element.parse(buf, key_seq.slice.start);
             const key = try der.Element.parse(buf, key_int.slice.end);
             const algo_param = try der.Element.parse(buf, algo_cat.slice.end);
             const named_curve = try Certificate.parseNamedCurve(buf, algo_param);
             return .{
                 .signature_scheme = signatureScheme(named_curve),
-                .key = .{ .ecdsa = ecdsaKey(buf, key) },
+                .key = .{ .ecdsa = try ecdsaKey(buf, key) },
             };
         },
-        else => unreachable,
+        .curveEd25519 => {
+            // RFC 8410: PKCS#8 privateKey OCTET STRING wraps a 32-byte OCTET STRING seed.
+            const seed_elem = try der.Element.parse(buf, key_str.slice.start);
+            const seed_bytes = content(buf, seed_elem);
+            if (seed_bytes.len != std.crypto.sign.Ed25519.KeyPair.seed_length)
+                return error.InvalidEncoding;
+            return .{
+                .signature_scheme = .ed25519,
+                .key = .{ .ed25519 = seed_bytes[0..std.crypto.sign.Ed25519.KeyPair.seed_length].* },
+            };
+        },
+        else => return error.UnsupportedKeyAlgorithm,
     }
 }
 
@@ -121,7 +154,7 @@ pub fn parseEcDer(bytes: []const u8) !PrivateKey {
     const named_curve = try Certificate.parseNamedCurve(bytes, curve);
     return .{
         .signature_scheme = signatureScheme(named_curve),
-        .key = .{ .ecdsa = ecdsaKey(bytes, key) },
+        .key = .{ .ecdsa = try ecdsaKey(bytes, key) },
     };
 }
 
@@ -133,9 +166,10 @@ fn signatureScheme(named_curve: Certificate.NamedCurve) proto.SignatureScheme {
     };
 }
 
-fn ecdsaKey(bytes: []const u8, e: der.Element) [max_ecdsa_key_len]u8 {
+fn ecdsaKey(bytes: []const u8, e: der.Element) ![max_ecdsa_key_len]u8 {
     const data = content(bytes, e);
-    var ecdsa_key: [max_ecdsa_key_len]u8 = undefined;
+    if (data.len == 0 or data.len > max_ecdsa_key_len) return error.InvalidEncoding;
+    var ecdsa_key: [max_ecdsa_key_len]u8 = @splat(0);
     @memcpy(ecdsa_key[0..data.len], data);
     return ecdsa_key;
 }
@@ -264,4 +298,34 @@ test "parse rsa pem" {
         try kp.secret.private_exponent.toBytes(&btytes, .big);
         try testing.expectEqualSlices(u8, private_exponent, &btytes);
     }
+}
+
+test "parse ed25519 pkcs8 pem and pkcs1 rsa pem and reject oversized pem" {
+    // 1. Ed25519 PKCS#8 PEM
+    const ed_pem =
+        \\-----BEGIN PRIVATE KEY-----
+        \\MC4CAQAwBQYDK2VwBCIEID+AkGxebtZrGEAj4UkSnhPaOavvKpsNQmjifYFz4CbY
+        \\-----END PRIVATE KEY-----
+    ;
+    const ed_pk = try parsePem(ed_pem);
+    try testing.expectEqual(.ed25519, ed_pk.signature_scheme);
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(ed_pk.key.ed25519);
+    const sig = try kp.sign("hello ed25519", null);
+    try sig.verify("hello ed25519", kp.public_key);
+
+    // 2. PKCS#1 RSA PRIVATE KEY PEM (wrapping id_rsa.der)
+    const der_bytes = @embedFile("rsa/testdata/id_rsa.der");
+    var b64_buf: [2048]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, der_bytes);
+    var pem_buf: [2200]u8 = undefined;
+    const rsa_pem = try std.fmt.bufPrint(&pem_buf, "-----BEGIN RSA PRIVATE KEY-----\n{s}\n-----END RSA PRIVATE KEY-----\n", .{b64});
+    const rsa_pk = try parsePem(rsa_pem);
+    try testing.expectEqual(.rsa_pss_rsae_sha256, rsa_pk.signature_scheme);
+    try testing.expectEqual(@as(usize, 2048), rsa_pk.key.rsa.public.modulus.bits());
+
+    // 3. Oversized base64 payload returns InvalidEncoding instead of panicking.
+    const big_body: [6000]u8 = @splat('A');
+    var oversized_buf: [6100]u8 = undefined;
+    const oversized_pem = try std.fmt.bufPrint(&oversized_buf, "-----BEGIN PRIVATE KEY-----\n{s}\n-----END PRIVATE KEY-----\n", .{&big_body});
+    try testing.expectError(error.InvalidEncoding, parsePem(oversized_pem));
 }

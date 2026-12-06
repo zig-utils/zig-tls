@@ -75,6 +75,9 @@ pub const CertKeyPair = struct {
     /// signatures with the same key to not repeat that operation.
     ecdsa_key_pair: ?EcdsaKeyPair = null,
 
+    /// Ed25519 key pair derived from key when using an Ed25519 certificate.
+    ed25519_key_pair: ?crypto.sign.Ed25519.KeyPair = null,
+
     /// Pre-serialized TLS 1.3 Certificate handshake message (type + len + body).
     tls13_certificate_msg: []const u8 = &.{},
 
@@ -107,7 +110,12 @@ pub const CertKeyPair = struct {
         defer key_file.close(io);
         const key = try PrivateKey.fromFile(allocator, key_file);
 
-        var pair: CertKeyPair = .{ .bundle = bundle, .key = key, .ecdsa_key_pair = try EcdsaKeyPair.init(key) };
+        var pair: CertKeyPair = .{
+            .bundle = bundle,
+            .key = key,
+            .ecdsa_key_pair = try EcdsaKeyPair.init(key),
+            .ed25519_key_pair = try initEd25519KeyPair(key),
+        };
         pair.cacheEcdsaP256SignScalar();
         try pair.cacheTls13CertificateMessage(allocator);
         try pair.cacheEcdsaP256W7Table(allocator);
@@ -128,7 +136,12 @@ pub const CertKeyPair = struct {
         defer key_file.close(io);
         const key = try PrivateKey.fromFile(allocator, key_file);
 
-        var pair: CertKeyPair = .{ .bundle = bundle, .key = key, .ecdsa_key_pair = try EcdsaKeyPair.init(key) };
+        var pair: CertKeyPair = .{
+            .bundle = bundle,
+            .key = key,
+            .ecdsa_key_pair = try EcdsaKeyPair.init(key),
+            .ed25519_key_pair = try initEd25519KeyPair(key),
+        };
         pair.cacheEcdsaP256SignScalar();
         try pair.cacheTls13CertificateMessage(allocator);
         try pair.cacheEcdsaP256W7Table(allocator);
@@ -150,9 +163,12 @@ pub const CertKeyPair = struct {
         var cert_buf: [32768]u8 = undefined;
         var cert_len: usize = 0;
 
-        // Use posix read since we may not have Io
-        const cert_path_z = @as([*:0]const u8, @ptrCast(cert_path.ptr));
-        const cert_fd = std.c.open(cert_path_z, .{}, @as(std.c.mode_t, 0));
+        // Copy to stack sentinel buffer rather than assuming cert_path is NUL-terminated.
+        var cert_path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (cert_path.len >= cert_path_buf.len) return error.NameTooLong;
+        @memcpy(cert_path_buf[0..cert_path.len], cert_path);
+        cert_path_buf[cert_path.len] = 0;
+        const cert_fd = std.c.open(&cert_path_buf, .{}, @as(std.c.mode_t, 0));
         if (cert_fd < 0) return error.FileNotFound;
         defer std.posix.close(@intCast(cert_fd));
 
@@ -193,12 +209,16 @@ pub const CertKeyPair = struct {
         }
 
         // Read key file using posix fd
-        const key_path_z = @as([*:0]const u8, @ptrCast(key_path.ptr));
-        const key_fd = std.c.open(key_path_z, .{}, @as(std.c.mode_t, 0));
+        var key_path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (key_path.len >= key_path_buf.len) return error.NameTooLong;
+        @memcpy(key_path_buf[0..key_path.len], key_path);
+        key_path_buf[key_path.len] = 0;
+        const key_fd = std.c.open(&key_path_buf, .{}, @as(std.c.mode_t, 0));
         if (key_fd < 0) return error.FileNotFound;
         defer std.posix.close(@intCast(key_fd));
 
         var key_buf: [8192]u8 = undefined;
+        defer crypto.secureZero(u8, &key_buf);
         var key_len: usize = 0;
         while (key_len < key_buf.len) {
             const n = std.posix.read(@intCast(key_fd), key_buf[key_len..]) catch break;
@@ -207,7 +227,12 @@ pub const CertKeyPair = struct {
         }
         const key = try PrivateKey.parsePem(key_buf[0..key_len]);
 
-        var pair: CertKeyPair = .{ .bundle = bundle, .key = key, .ecdsa_key_pair = try EcdsaKeyPair.init(key) };
+        var pair: CertKeyPair = .{
+            .bundle = bundle,
+            .key = key,
+            .ecdsa_key_pair = try EcdsaKeyPair.init(key),
+            .ed25519_key_pair = try initEd25519KeyPair(key),
+        };
         pair.cacheEcdsaP256SignScalar();
         try pair.cacheTls13CertificateMessage(allocator);
         try pair.cacheEcdsaP256W7Table(allocator);
@@ -240,7 +265,12 @@ pub const CertKeyPair = struct {
         // Bench/test credentials may be expired; use 0 so parseCert does not drop them.
         try addCertsFromPem(&bundle, allocator, cert_pem, 0);
         const key = try PrivateKey.parsePem(key_pem);
-        var pair: CertKeyPair = .{ .bundle = bundle, .key = key, .ecdsa_key_pair = try EcdsaKeyPair.init(key) };
+        var pair: CertKeyPair = .{
+            .bundle = bundle,
+            .key = key,
+            .ecdsa_key_pair = try EcdsaKeyPair.init(key),
+            .ed25519_key_pair = try initEd25519KeyPair(key),
+        };
         pair.cacheEcdsaP256SignScalar();
         try pair.cacheTls13CertificateMessage(allocator);
         try pair.cacheEcdsaP256W7Table(allocator);
@@ -293,6 +323,11 @@ pub const CertKeyPair = struct {
         if (c.tls13_certificate_msg.len != 0) allocator.free(c.tls13_certificate_msg);
         if (c.ecdsa_p256_w7_table) |w7| ecdsa_p256.W7Table.deinit(allocator, w7);
         c.bundle.deinit(allocator);
+    }
+
+    fn initEd25519KeyPair(pk: PrivateKey) !?crypto.sign.Ed25519.KeyPair {
+        if (pk.signature_scheme != .ed25519) return null;
+        return try crypto.sign.Ed25519.KeyPair.generateDeterministic(pk.key.ed25519);
     }
 
     const EcdsaKeyPair = union(enum) {
@@ -461,8 +496,9 @@ pub const CertificateBuilder = struct {
     }
 
     pub fn makeCertificateVerify(h: CertificateBuilder, w: *record.Writer) !void {
-        // Creates signature for client certificate signature message.
-        // Returns signature bytes and signature scheme.
+        // Creates signature for certificate verify message.
+        // Hoist signature buffer to function scope so returned slices never dangle.
+        var sig_buf: [512]u8 = undefined;
         const signature, const signature_scheme = switch (h.cert_key_pair.key.signature_scheme) {
             inline .ecdsa_secp256r1_sha256,
             .ecdsa_secp384r1_sha384,
@@ -511,12 +547,23 @@ pub const CertificateBuilder = struct {
                     },
                     else => unreachable,
                 };
-                var buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
                 const der_bytes = if (comptime_scheme == .ecdsa_secp256r1_sha256)
-                    ecdsa_p256.signatureToDerTls(signature, &buf)
+                    ecdsa_p256.signatureToDerTls(signature, sig_buf[0..Ecdsa.Signature.der_encoded_length_max])
                 else
-                    signature.toDer(&buf);
+                    signature.toDer(sig_buf[0..Ecdsa.Signature.der_encoded_length_max]);
                 break :brk .{ der_bytes, comptime_scheme };
+            },
+            .ed25519 => brk: {
+                const key_pair = h.cert_key_pair.ed25519_key_pair orelse return error.TlsUnknownSignatureScheme;
+                if (h.tls_version != .tls_1_3) return error.TlsUnknownSignatureScheme;
+                const verify_bytes = switch (h.side) {
+                    .server => h.transcript.serverCertificateVerify(),
+                    .client => h.transcript.clientCertificateVerify(),
+                };
+                const sig = try key_pair.sign(verify_bytes, null);
+                const sig_len = crypto.sign.Ed25519.Signature.encoded_length;
+                sig_buf[0..sig_len].* = sig.toBytes();
+                break :brk .{ sig_buf[0..sig_len], proto.SignatureScheme.ed25519 };
             },
             inline .rsa_pss_rsae_sha256,
             .rsa_pss_rsae_sha384,
@@ -525,8 +572,7 @@ pub const CertificateBuilder = struct {
                 const Hash = SchemeHash(comptime_scheme);
                 var signer = try h.cert_key_pair.key.key.rsa.signerOaep(Hash, null);
                 h.setSignatureVerifyBytes(&signer);
-                var buf: [512]u8 = undefined;
-                const signature = try signer.finalize(&buf);
+                const signature = try signer.finalize(&sig_buf);
                 break :brk .{ signature.bytes, comptime_scheme };
             },
             else => return error.TlsUnknownSignatureScheme,
@@ -1029,6 +1075,14 @@ pub const CertificateParser = struct {
 
     pub fn verifySignatureTranscript(h: *CertificateParser, transcript: *Transcript, side: CertificateVerifySide) !void {
         switch (h.signature_scheme) {
+            // RFC 8446 §4.2.3: SHA-1 and RSASSA-PKCS1-v1_5 MUST NOT be used in
+            // TLS 1.3 CertificateVerify messages.
+            .rsa_pkcs1_sha1,
+            .ecdsa_sha1,
+            .rsa_pkcs1_sha256,
+            .rsa_pkcs1_sha384,
+            .rsa_pkcs1_sha512,
+            => return error.TlsBadSignatureScheme,
             .ecdsa_secp256r1_sha256 => {
                 if (h.pub_key_algo != .X9_62_id_ecPublicKey) return error.TlsBadSignatureScheme;
                 if (h.pub_key_algo.X9_62_id_ecPublicKey != .X9_62_prime256v1) return error.TlsUnknownSignatureScheme;

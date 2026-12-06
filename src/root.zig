@@ -573,6 +573,117 @@ test "min_version/max_version enforcement and RFC 8446 downgrade protection" {
     }
 }
 
+test "TLS 1.3 with P-384 and Ed25519 certificates + X25519MLKEM768 + AES-256-GCM" {
+    const testing = @import("std").testing;
+    const allocator = testing.allocator;
+
+    var sc_buf: [max_ciphertext_record_len]u8 = undefined;
+    var cs_buf: [max_ciphertext_record_len]u8 = undefined;
+
+    // 1. P-384 certificate + X25519MLKEM768 + AES_256_GCM_SHA384 (NSA interim P-384 + PQ key exchange)
+    {
+        const p384_cert_pem =
+            \\-----BEGIN CERTIFICATE-----
+            \\MIIBzzCCAVagAwIBAgIUZPL5nFeYL9KzUGcotCJIESOowSEwCgYIKoZIzj0EAwMw
+            \\FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwNjE2NTUyMloXDTQ2MTIwMTE2
+            \\NTUyMlowFDESMBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACID
+            \\YgAEQYskIn9SZszt0AHENGvXQyal/V/nEG02VsmIc5SvoT9ZQ6ufQcgijXK8Z6FO
+            \\CFeGndv/uHPdh7qebp0jRL1AfTC+TmjncwqbD8cusFC9/eBKrlXblEiwDfVA7DHl
+            \\+7Ylo2kwZzAdBgNVHQ4EFgQUHx82us0c3hNNLdWSZDmwV/8osKIwHwYDVR0jBBgw
+            \\FoAUHx82us0c3hNNLdWSZDmwV/8osKIwDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREE
+            \\DTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwMDZwAwZAIwZ0Yh6NHSLTat+hCA1g6V
+            \\LqjsE7YL9EFF+PW6F0gzJGNcWXwDPWE7825E9cNQ8Og7AjBWoxkd7WdUuuGRL4qd
+            \\1mMriMXO6IL+1z/WSA5Du1HbGVj1AtKjprTlg/nkeZmE1KA=
+            \\-----END CERTIFICATE-----
+        ;
+        const p384_key_pem =
+            \\-----BEGIN EC PRIVATE KEY-----
+            \\MIGkAgEBBDBWPsZikGxOkqzn6ednV4TZCFMpZIsRWGkI8ZqSwNj+VLbuSe52fayb
+            \\H19eVY3FaxygBwYFK4EEACKhZANiAARBiyQif1JmzO3QAcQ0a9dDJqX9X+cQbTZW
+            \\yYhzlK+hP1lDq59ByCKNcrxnoU4IV4ad2/+4c92Hup5unSNEvUB9ML5OaOdzCpsP
+            \\xy6wUL394EquVduUSLAN9UDsMeX7tiU=
+            \\-----END EC PRIVATE KEY-----
+        ;
+        var auth = try config.CertKeyPair.fromPem(allocator, p384_cert_pem, p384_key_pem);
+        defer auth.deinit(allocator);
+
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = auth.bundle,
+            .named_groups = config.named_groups.post_quantum,
+            .cipher_suites = config.cipher_suites.cnsa2,
+            .min_version = .tls_1_3,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = &auth,
+            .enable_post_quantum = true,
+            .cipher_suites = config.cipher_suites.cnsa2,
+            .min_version = .tls_1_3,
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.x25519_ml_kem768, srv.inner.named_group);
+        try testing.expectEqual(config.CipherSuite.AES_256_GCM_SHA384, srv.inner.cipher_suite);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "P-384 + X25519MLKEM768 + AES-256-GCM-SHA384";
+        const enc = try c_conn.encrypt(msg, &cs_buf);
+        const dec = try s_conn.decrypt(enc.ciphertext, &sc_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+
+    // 2. Ed25519 certificate + X25519MLKEM768 + TLS 1.3
+    {
+        const ed_cert_pem =
+            \\-----BEGIN CERTIFICATE-----
+            \\MIIBUzCCAQWgAwIBAgIUZr+xRnFWdGc+oSUvydhqEtWsmsUwBQYDK2VwMBQxEjAQ
+            \\BgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEyMDYxNjU1MjJaFw00NjEyMDExNjU1MjJa
+            \\MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhAJCOGnAKBCbHSEajesQH
+            \\EUu3NwVdNRK9EpAOZmfJHVZLo2kwZzAdBgNVHQ4EFgQUkJyp2OpyavEXu0nMqvqp
+            \\dYkpO7kwHwYDVR0jBBgwFoAUkJyp2OpyavEXu0nMqvqpdYkpO7kwDwYDVR0TAQH/
+            \\BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwBQYDK2VwA0EAtvGZRsSuHOui
+            \\Kurt8mgK/UPr9nfsGQXALqy52/ZVBUVGr+4bw/Ltzqz/S3CanC+dDoFpOR8AxqYK
+            \\o6UIp2dmCA==
+            \\-----END CERTIFICATE-----
+        ;
+        const ed_key_pem =
+            \\-----BEGIN PRIVATE KEY-----
+            \\MC4CAQAwBQYDK2VwBCIEID+AkGxebtZrGEAj4UkSnhPaOavvKpsNQmjifYFz4CbY
+            \\-----END PRIVATE KEY-----
+        ;
+        var auth = try config.CertKeyPair.fromPem(allocator, ed_cert_pem, ed_key_pem);
+        defer auth.deinit(allocator);
+
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = auth.bundle,
+            .named_groups = config.named_groups.post_quantum,
+            .cipher_suites = config.cipher_suites.tls13,
+            .min_version = .tls_1_3,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = &auth,
+            .enable_post_quantum = true,
+            .min_version = .tls_1_3,
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.x25519_ml_kem768, srv.inner.named_group);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "Ed25519 + X25519MLKEM768";
+        const enc = try s_conn.encrypt(msg, &sc_buf);
+        const dec = try c_conn.decrypt(enc.ciphertext, &cs_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+}
+
 test "nonblock handshake and connection" {
     const testing = @import("std").testing;
 

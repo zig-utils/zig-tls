@@ -536,6 +536,7 @@ pub const Handshake = struct {
         log.info("TLS 1.2 ServerKeyExchange: signature_scheme={x}, ecdsa_key_pair_present={}", .{ @backingInt(signature_scheme), auth.ecdsa_key_pair != null });
         try hw.enumValue(signature_scheme);
 
+        var sig_buf: [512]u8 = undefined;
         const signature = switch (signature_scheme) {
             inline .ecdsa_secp256r1_sha256,
             .ecdsa_secp384r1_sha384,
@@ -554,8 +555,7 @@ pub const Handshake = struct {
                 log.info("TLS 1.2 ServerKeyExchange: finalizing signature", .{});
                 const sig = try signer.finalize();
                 log.info("TLS 1.2 ServerKeyExchange: converting to DER", .{});
-                var buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
-                break :brk sig.toDer(&buf);
+                break :brk sig.toDer(sig_buf[0..Ecdsa.Signature.der_encoded_length_max]);
             },
             inline .rsa_pss_rsae_sha256,
             .rsa_pss_rsae_sha384,
@@ -564,8 +564,7 @@ pub const Handshake = struct {
                 const Hash = common.SchemeHash(comptime_scheme);
                 var signer = try auth.key.key.rsa.signerOaep(Hash, null);
                 signer.update(sign_data);
-                var buf: [512]u8 = undefined;
-                const sig = try signer.finalize(&buf);
+                const sig = try signer.finalize(&sig_buf);
                 break :brk sig.bytes;
             },
             else => return error.TlsUnknownSignatureScheme,
@@ -834,7 +833,7 @@ pub const Handshake = struct {
                 try appendMsg(&flight_buf, &flight_len, cert_hw.buffered());
                 h.transcript.update(cert_hw.buffered());
 
-                var cv_msg: [512]u8 = undefined;
+                var cv_msg: [528]u8 = undefined;
                 var cv_hw = record.Writer.init(&cv_msg);
                 try cb.makeCertificateVerify(&cv_hw);
                 try appendMsg(&flight_buf, &flight_len, cv_hw.buffered());
