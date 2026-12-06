@@ -40,6 +40,7 @@ pub fn CachedAesGcm(comptime Aes: type) type {
 
         fn ensureTls13MacAfterAd(ctx: *@This(), ad: *const [5]u8) void {
             const payload_len = mem.readInt(u16, ad[3..5], .big);
+            if (payload_len < tag_length) return;
             if (ctx.tls13_payload_len == payload_len) return;
             var ad_block: [16]u8 = undefined;
             @memcpy(ad_block[0..5], ad);
@@ -182,7 +183,7 @@ pub fn CachedAesGcm(comptime Aes: type) type {
             const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
             if (!verify) {
                 crypto.secureZero(u8, &computed_tag);
-                @memset(m, undefined);
+                crypto.secureZero(u8, m);
                 return error.AuthenticationFailed;
             }
 
@@ -220,7 +221,9 @@ pub fn CachedAesGcm(comptime Aes: type) type {
                     const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
                     if (!verify) {
                         crypto.secureZero(u8, &computed_tag);
-                        @memset(m, undefined);
+                        // Wipe unauthenticated plaintext written by stitched decryptBulk
+                        // (note: @memset(m, undefined) is elided in ReleaseFast).
+                        crypto.secureZero(u8, m);
                         return error.AuthenticationFailed;
                     }
                     return;
@@ -237,12 +240,26 @@ pub fn CachedAesGcm(comptime Aes: type) type {
             const verify = crypto.timing_safe.eql([tag_length]u8, computed_tag, tag);
             if (!verify) {
                 crypto.secureZero(u8, &computed_tag);
-                @memset(m, undefined);
+                crypto.secureZero(u8, m);
                 return error.AuthenticationFailed;
             }
 
             const j = ctx.tls13_bulk_ivec;
             modes.ctr(@TypeOf(ctx.aes), ctx.aes, m, c, j, .big);
+        }
+
+        /// Securely erase expanded AES round keys, GHASH H-table, and cached tag masks.
+        pub fn zeroize(ctx: *@This()) void {
+            crypto.secureZero(u8, mem.asBytes(&ctx.aes));
+            crypto.secureZero(u8, &ctx.h);
+            if (comptime has_stitched_gcm) {
+                crypto.secureZero(u8, mem.asBytes(&ctx.hw_aes_key));
+                crypto.secureZero(u8, mem.asBytes(&ctx.hw_htable));
+            }
+            crypto.secureZero(u8, mem.asBytes(&ctx.tls13_mac_after_ad));
+            crypto.secureZero(u8, &ctx.tls13_tag_mask);
+            crypto.secureZero(u8, &ctx.tls13_bulk_ivec);
+            ctx.tls13_payload_len = 0xffff;
         }
     };
 }
@@ -385,4 +402,29 @@ test "CachedAesGcm roundtrip" {
     var out: [m.len]u8 = undefined;
     try ctx.decrypt(&out, &c, tag, ad, npub);
     try testing.expectEqualSlices(u8, m, &out);
+}
+
+test "CachedAesGcm wipes output buffer on auth failure and zeroizes schedules" {
+    const Cached = CachedAesGcm(crypto.core.aes.Aes256);
+    const key: [32]u8 = @splat(0x7a);
+    var ctx = Cached.fromKey(key);
+    const npub: [12]u8 = @splat(0x3b);
+    const m: [512]u8 = @splat(0x5c);
+    var ad: [5]u8 = .{ 0x17, 0x03, 0x03, 0x02, 0x10 }; // 512 + 16 = 528 = 0x0210
+    var c: [m.len]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    ctx.encryptTls13(&c, &tag, &m, &ad, npub);
+
+    // Tamper tag: stitched decryptBulk writes plaintext before tag check,
+    // so decryptTls13 MUST wipe `out` before returning AuthenticationFailed.
+    tag[0] ^= 0x01;
+    var out: [m.len]u8 = @splat(0xaa);
+    try testing.expectError(error.AuthenticationFailed, ctx.decryptTls13(&out, &c, tag, &ad, npub));
+    const expected_zero: [m.len]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &expected_zero, &out);
+
+    ctx.zeroize();
+    const zero16: [16]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &zero16, &ctx.h);
+    try testing.expectEqualSlices(u8, &zero16, &ctx.tls13_tag_mask);
 }

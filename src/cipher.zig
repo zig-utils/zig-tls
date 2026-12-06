@@ -315,6 +315,8 @@ pub const Cipher = union(CipherSuite) {
                 if (@hasField(T, "decrypt_secret")) crypto.secureZero(u8, &f.decrypt_secret);
                 if (@hasField(T, "encrypt_npub")) crypto.secureZero(u8, &f.encrypt_npub);
                 if (@hasField(T, "decrypt_npub")) crypto.secureZero(u8, &f.decrypt_npub);
+                if (@hasField(T, "gcm_enc") and @FieldType(T, "gcm_enc") != void) f.gcm_enc.zeroize();
+                if (@hasField(T, "gcm_dec") and @FieldType(T, "gcm_dec") != void) f.gcm_dec.zeroize();
             },
         }
     }
