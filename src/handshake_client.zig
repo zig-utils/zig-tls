@@ -937,7 +937,7 @@ pub const Handshake = struct {
                             .finished => {
                                 const actual = try d.slice(length);
                                 const expected = h.transcript.serverFinishedTls13();
-                                if (!mem.eql(u8, expected, actual))
+                                if (!common.timingSafeEql(expected, actual))
                                     return error.TlsDecryptError;
                                 cleartext_off += d.idx;
                                 h.transcript.update(cleartext[transcript_start..cleartext_off]);
@@ -1121,7 +1121,7 @@ pub const Handshake = struct {
             if (content_type != .handshake)
                 return error.TlsUnexpectedMessage;
             const expected = record.handshakeHeader(.finished, 12) ++ h.transcript.serverFinishedTls12(&h.master_secret);
-            if (!mem.eql(u8, server_finished, &expected))
+            if (!common.timingSafeEql(server_finished, &expected))
                 return error.TlsBadRecordMac;
         }
     }

@@ -219,8 +219,8 @@ pub const Handshake = struct {
         };
 
         if (h.hello_retry_sent) {
-            if (h.client_cookie.len == 0 or h.client_cookie.len != h.hello_retry_cookie_len or
-                !mem.eql(u8, h.client_cookie, h.hello_retry_cookie[0..h.hello_retry_cookie_len]))
+            if (h.client_cookie.len == 0 or
+                !common.timingSafeEql(h.client_cookie, h.hello_retry_cookie[0..h.hello_retry_cookie_len]))
                 return error.TlsIllegalParameter;
         } else if (h.tls_version == .tls_1_3 and opt.send_hello_retry_for_preferred_group and
             h.needsHelloRetry(opt.effectiveNamedGroups()))
@@ -228,10 +228,17 @@ pub const Handshake = struct {
             try h.sendHelloRetryRequest(opt);
             try h.output.flush();
             h.hello_retry_sent = true;
+            h.client_cookie = &.{};
             h.readClientHello(opt, opt.effectiveNamedGroups()) catch |err| {
                 try h.writeAlert(null, err);
                 return err;
             };
+            if (h.client_cookie.len == 0 or
+                !common.timingSafeEql(h.client_cookie, h.hello_retry_cookie[0..h.hello_retry_cookie_len]))
+            {
+                try h.writeAlert(null, error.TlsIllegalParameter);
+                return error.TlsIllegalParameter;
+            }
         }
 
         // SNI callback may override server certificate
@@ -717,7 +724,7 @@ pub const Handshake = struct {
 
             const client_verify_data = try d.slice(12);
             const expected_verify_data = h.transcript.clientFinishedTls12(&h.master_secret);
-            if (!mem.eql(u8, client_verify_data, &expected_verify_data))
+            if (!common.timingSafeEql(client_verify_data, &expected_verify_data))
                 return error.TlsDecryptError;
 
             // Update transcript with Finished message
@@ -910,7 +917,7 @@ pub const Handshake = struct {
                             .finished => {
                                 const actual = try d.slice(length);
                                 const expected = h.transcript.clientFinishedTls13();
-                                if (!mem.eql(u8, expected, actual))
+                                if (!common.timingSafeEql(expected, actual))
                                     return if (expected.len == actual.len)
                                         error.TlsDecryptError
                                     else
@@ -1308,8 +1315,7 @@ pub const Handshake = struct {
                 h.transcript.use(h.cipher_suite.hash());
                 h.transcript.update(d.payload[0..h.psk_binder_pos]);
                 const expected = h.transcript.pskBinder();
-                if (h.psk_offer_binder_len != expected.len or
-                    !mem.eql(u8, expected, h.psk_offer_binder[0..h.psk_offer_binder_len]))
+                if (!common.timingSafeEql(expected, h.psk_offer_binder[0..h.psk_offer_binder_len]))
                     return error.TlsDecryptError;
                 h.transcript.update(d.payload[h.psk_binder_pos..h.psk_binder_end]);
                 transcript_updated = true;

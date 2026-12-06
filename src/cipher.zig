@@ -373,6 +373,7 @@ fn Aead12Type(comptime AeadType: type) type {
             content_type: proto.ContentType,
             cleartext: []const u8,
         ) ![]const u8 {
+            if (self.encrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const record_len = record.header_len + explicit_iv_len + cleartext.len + auth_tag_len;
             if (buf.len < record_len) return error.TlsCipherNoSpaceLeft;
 
@@ -390,7 +391,7 @@ fn Aead12Type(comptime AeadType: type) type {
             } else {
                 AeadType.encrypt(ciphertext, auth_tag, cleartext, &ad, iv, self.encrypt_key);
             }
-            self.encrypt_seq +%= 1;
+            self.encrypt_seq += 1;
 
             return buf[0..record_len];
         }
@@ -409,6 +410,7 @@ fn Aead12Type(comptime AeadType: type) type {
             buf: []u8,
             rec: Record,
         ) !struct { proto.ContentType, []u8 } {
+            if (self.decrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const overhead = explicit_iv_len + auth_tag_len;
             if (rec.payload.len < overhead) return error.TlsDecryptError;
             const cleartext_len = rec.payload.len - overhead;
@@ -426,7 +428,7 @@ fn Aead12Type(comptime AeadType: type) type {
             } else {
                 AeadType.decrypt(cleartext, ciphertext, auth_tag.*, &ad, iv, self.decrypt_key) catch return error.TlsDecryptError;
             }
-            self.decrypt_seq +%= 1;
+            self.decrypt_seq += 1;
             return .{ rec.content_type, cleartext };
         }
     };
@@ -474,6 +476,7 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
             content_type: proto.ContentType,
             cleartext: []const u8,
         ) ![]const u8 {
+            if (self.encrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const record_len = record.header_len + cleartext.len + auth_tag_len;
             if (buf.len < record_len) return error.TlsCipherNoSpaceLeft;
 
@@ -483,7 +486,7 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
             const ad = additionalData(self.encrypt_seq, content_type, cleartext.len);
             const iv = ivWithSeq(nonce_len, self.encrypt_iv, self.encrypt_seq);
             AeadType.encrypt(ciphertext, auth_tag, cleartext, &ad, iv, self.encrypt_key);
-            self.encrypt_seq +%= 1;
+            self.encrypt_seq += 1;
 
             buf[0..record.header_len].* = record.header(content_type, ciphertext.len + auth_tag.len);
             return buf[0..record_len];
@@ -503,6 +506,7 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
             buf: []u8,
             rec: Record,
         ) !struct { proto.ContentType, []u8 } {
+            if (self.decrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const overhead = auth_tag_len;
             if (rec.payload.len < overhead) return error.TlsDecryptError;
             const cleartext_len = rec.payload.len - overhead;
@@ -515,7 +519,7 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
             const ad = additionalData(self.decrypt_seq, rec.content_type, cleartext_len);
             const iv = ivWithSeq(nonce_len, self.decrypt_iv, self.decrypt_seq);
             AeadType.decrypt(cleartext, ciphertext, auth_tag.*, &ad, iv, self.decrypt_key) catch return error.TlsDecryptError;
-            self.decrypt_seq +%= 1;
+            self.decrypt_seq += 1;
             return .{ rec.content_type, cleartext };
         }
     };
@@ -636,6 +640,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             content_type: proto.ContentType,
             cleartext: []const u8,
         ) ![]const u8 {
+            if (self.encrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const payload_len = cleartext.len + 1 + auth_tag_len;
             const record_len = record.header_len + payload_len;
             if (buf.len < record_len) return error.TlsCipherNoSpaceLeft;
@@ -644,7 +649,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             header.* = record.header(.application_data, payload_len);
 
             // Skip @memcpy if cleartext is already part of the buf at right position
-            if (&cleartext[0] != &buf[record.header_len]) {
+            if (cleartext.len > 0 and cleartext.ptr != buf[record.header_len..].ptr) {
                 @memcpy(buf[record.header_len..][0..cleartext.len], cleartext);
             }
             buf[record.header_len + cleartext.len] = @backingInt(content_type);
@@ -659,7 +664,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             } else {
                 AeadType.encrypt(ciphertext, auth_tag, ciphertext, header, iv, self.encrypt_key);
             }
-            self.encrypt_seq +%= 1;
+            self.encrypt_seq += 1;
             return buf[0..record_len];
         }
 
@@ -670,6 +675,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
 
         /// Encrypt TLS 1.3 application data with cleartext already at `buf[record.header_len..][0..cleartext_len]`.
         pub fn encryptApplication(self: *Self, buf: []u8, cleartext_len: usize) !usize {
+            if (self.encrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const payload_len = cleartext_len + 1 + auth_tag_len;
             const record_len = record.header_len + payload_len;
             if (buf.len < record_len) return error.TlsCipherNoSpaceLeft;
@@ -694,7 +700,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             } else {
                 AeadType.encrypt(ciphertext, auth_tag, ciphertext, ad, iv, self.encrypt_key);
             }
-            self.encrypt_seq +%= 1;
+            self.encrypt_seq += 1;
             return record_len;
         }
 
@@ -710,6 +716,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             buf: []u8,
             rec: Record,
         ) !struct { proto.ContentType, []u8 } {
+            if (self.decrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const overhead = auth_tag_len + 1;
             if (rec.payload.len < overhead) return error.TlsDecryptError;
             const ciphertext_len = rec.payload.len - auth_tag_len;
@@ -728,12 +735,13 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
                 AeadType.decrypt(buf[0..ciphertext_len], ciphertext, auth_tag.*, rec.header, iv, self.decrypt_key) catch return error.TlsBadRecordMac;
             }
 
-            self.decrypt_seq +%= 1;
+            self.decrypt_seq += 1;
             return decodeInnerPlaintext(buf[0..ciphertext_len]);
         }
 
         /// Decrypt a full TLS 1.3 record buffer in place (header + payload).
         pub fn decryptRecordInPlace(self: *Self, record_buf: []u8) ![]const u8 {
+            if (self.decrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             const overhead = auth_tag_len + 1;
             if (record_buf.len < record.header_len) return error.TlsDecodeError;
             const payload_len = mem.readInt(u16, record_buf[3..5], .big);
@@ -752,7 +760,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             } else {
                 AeadType.decrypt(ciphertext, ciphertext, auth_tag.*, ad, iv, self.decrypt_key) catch return error.TlsBadRecordMac;
             }
-            self.decrypt_seq +%= 1;
+            self.decrypt_seq += 1;
             _, const content = try decodeInnerPlaintext(ciphertext);
             return content;
         }
@@ -815,6 +823,7 @@ fn CbcType(comptime BlockCipher: type, comptime HashType: type) type {
             content_type: proto.ContentType,
             cleartext: []const u8,
         ) ![]const u8 {
+            if (self.encrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
             if (buf.len < self.recordLen(cleartext.len)) return error.TlsCipherNoSpaceLeft;
             const cleartext_idx = record.header_len + iv_len; // position of cleartext in buf
             @memcpy(buf[cleartext_idx..][0..cleartext.len], cleartext);
@@ -827,7 +836,7 @@ fn CbcType(comptime BlockCipher: type, comptime HashType: type) type {
                 @memcpy(mac_msg[0..ad.len], &ad);
                 const mac = buf[cleartext_idx + cleartext.len ..][0..mac_len];
                 Hmac.create(mac, mac_msg, &self.encrypt_secret);
-                self.encrypt_seq +%= 1;
+                self.encrypt_seq += 1;
             }
 
             // ...         | cleartext | mac |  ...
@@ -865,13 +874,15 @@ fn CbcType(comptime BlockCipher: type, comptime HashType: type) type {
             buf: []u8,
             rec: Record,
         ) !struct { proto.ContentType, []u8 } {
-            if (rec.payload.len < iv_len + mac_len + 1) return error.TlsDecryptError;
+            if (self.decrypt_seq == std.math.maxInt(u64)) return error.TlsSequenceOverflow;
+            if (rec.payload.len < iv_len + mac_len + 1) return error.TlsBadRecordMac;
 
             // --------- payload ------------
             // iv | ------ ciphertext -------
             // iv | cleartext | mac | padding
             const iv = rec.payload[0..iv_len];
             const ciphertext = rec.payload[iv_len..];
+            if (ciphertext.len == 0 or ciphertext.len % 16 != 0) return error.TlsBadRecordMac;
 
             if (buf.len < ciphertext.len + additional_data_len) return error.TlsCipherNoSpaceLeft;
             // ---------- buf ---------------
@@ -885,14 +896,25 @@ fn CbcType(comptime BlockCipher: type, comptime HashType: type) type {
                 tls12_decrypt_scratch[0..ciphertext.len]
             else
                 plaintext;
-            CBC.init(self.decrypt_key).decrypt(decrypt_dst, ciphertext, iv[0..iv_len].*) catch return error.TlsDecryptError;
+            CBC.init(self.decrypt_key).decrypt(decrypt_dst, ciphertext, iv[0..iv_len].*) catch return error.TlsBadRecordMac;
             if (decrypt_dst.ptr != plaintext.ptr) @memcpy(plaintext, decrypt_dst);
 
-            // get padding len from last padding byte
-            const padding_len = plaintext[plaintext.len - 1] + 1;
-            if (plaintext.len < mac_len + padding_len) return error.TlsDecryptError;
-            // split plaintext into cleartext and mac
-            const cleartext_len = plaintext.len - mac_len - padding_len;
+            // RFC 5246 §6.2.3.2: widen pad byte before +1 (avoids u8 overflow on 0xFF)
+            // and validate EVERY padding byte in constant time (prevents POODLE oracle).
+            const pad_byte = plaintext[plaintext.len - 1];
+            const padding_len: usize = @as(usize, pad_byte) + 1;
+            const pad_in_range = plaintext.len >= mac_len + padding_len;
+            const effective_padding_len: usize = if (pad_in_range) padding_len else 0;
+
+            var pad_bad: u8 = if (pad_in_range) 0 else 1;
+            const check_start = plaintext.len - @min(plaintext.len, 256);
+            for (plaintext[check_start..], check_start..) |b, idx| {
+                const in_pad: u8 = @intFromBool(idx >= plaintext.len - effective_padding_len);
+                pad_bad |= (b ^ pad_byte) & (0 -% in_pad);
+            }
+
+            // split plaintext into cleartext and mac (safe even when pad_in_range is false)
+            const cleartext_len = if (pad_in_range) plaintext.len - mac_len - padding_len else 0;
             const cleartext = plaintext[0..cleartext_len];
             const mac = plaintext[cleartext_len..][0..mac_len];
 
@@ -900,14 +922,15 @@ fn CbcType(comptime BlockCipher: type, comptime HashType: type) type {
             var ad = additionalData(self.decrypt_seq, rec.content_type, cleartext_len);
             @memcpy(buf[0..ad.len], &ad);
             const mac_msg = buf[0 .. ad.len + cleartext_len];
-            self.decrypt_seq +%= 1;
 
-            // calculate expected mac and compare with received mac
+            // calculate expected mac and compare in constant time
             var expected_mac: [mac_len]u8 = undefined;
             Hmac.create(&expected_mac, mac_msg, &self.decrypt_secret);
-            if (!std.mem.eql(u8, &expected_mac, mac))
+            const mac_ok = crypto.timing_safe.eql([mac_len]u8, expected_mac, mac.*);
+            if (pad_bad != 0 or !mac_ok)
                 return error.TlsBadRecordMac;
 
+            self.decrypt_seq += 1;
             return .{ rec.content_type, cleartext };
         }
     };
@@ -1461,4 +1484,61 @@ test "TLS 1.3 inner plaintext rejects missing or invalid types and oversized con
     try testing.expectError(error.TlsRecordOverflow, server.decrypt(&clear, Record.init(oversized)));
     server = try Cipher.initTls13(.AES_128_GCM_SHA256, secret, .server);
     try testing.expectError(error.TlsRecordOverflow, server.decryptRecordInPlace(oversized));
+}
+
+test "sequence number overflow is rejected before nonce reuse" {
+    const secret: Transcript.Secret = .{ .client = &@as([64]u8, @splat(0x21)), .server = &@as([64]u8, @splat(0x42)) };
+    var c = try Cipher.initTls13(.AES_256_GCM_SHA384, secret, .client);
+    c.AES_256_GCM_SHA384.encrypt_seq = std.math.maxInt(u64);
+    var out: [128]u8 = undefined;
+    try testing.expectError(error.TlsSequenceOverflow, c.encrypt(&out, .application_data, "hi"));
+
+    // Empty TLS 1.3 record encrypt does not panic on empty slice pointer.
+    var c2 = try Cipher.initTls13(.AES_256_GCM_SHA384, secret, .client);
+    var s2 = try Cipher.initTls13(.AES_256_GCM_SHA384, secret, .server);
+    const enc = try c2.encrypt(&out, .application_data, "");
+    var dec_buf: [128]u8 = undefined;
+    const ct, const clear = try s2.decrypt(&dec_buf, Record.init(enc));
+    try testing.expectEqual(.application_data, ct);
+    try testing.expectEqual(@as(usize, 0), clear.len);
+}
+
+test "CBC decrypt rejects invalid padding bytes and 0xFF trailing byte without panicking" {
+    var key_material: [192]u8 = @splat(0x55);
+    var enc_c = try Cipher.initTls12(.ECDHE_RSA_WITH_AES_128_CBC_SHA256, &key_material, .client);
+    var dec_c = try Cipher.initTls12(.ECDHE_RSA_WITH_AES_128_CBC_SHA256, &key_material, .server);
+
+    // 1. Tamper with an interior padding byte (POODLE check): must return TlsBadRecordMac.
+    var rec_buf: [256]u8 = undefined;
+    const wire = try enc_c.encrypt(&rec_buf, .application_data, "abc");
+    var tampered: [256]u8 = undefined;
+    @memcpy(tampered[0..wire.len], wire);
+    // Flip a bit in the previous CBC block so decryption corrupts an earlier padding byte.
+    tampered[wire.len - 18] ^= 0x01;
+    var clear_buf: [256]u8 = undefined;
+    try testing.expectError(error.TlsBadRecordMac, dec_c.decrypt(&clear_buf, Record.init(tampered[0..wire.len])));
+
+    // 2. Crafted block whose decrypted last byte is 0xFF must not overflow u8.
+    const fake_plain: [64]u8 = @splat(0xFF);
+    var fake_wire: [record.header_len + 16 + 64]u8 = undefined;
+    fake_wire[0..record.header_len].* = record.header(.application_data, 16 + 64);
+    @memset(fake_wire[record.header_len..][0..16], 0x11);
+    // Encrypt raw 64 bytes directly with CBC (last byte decrypts to 0xFF).
+    const enc_ctx = crypto.core.aes.Aes128.initEnc(dec_c.ECDHE_RSA_WITH_AES_128_CBC_SHA256.decrypt_key);
+    var prev: [16]u8 = @splat(0x11);
+    for (0..4) |blk| {
+        var x: [16]u8 = undefined;
+        for (0..16) |j| x[j] = fake_plain[blk * 16 + j] ^ prev[j];
+        var out_blk: [16]u8 = undefined;
+        enc_ctx.encrypt(&out_blk, &x);
+        @memcpy(fake_wire[record.header_len + 16 + blk * 16 ..][0..16], &out_blk);
+        prev = out_blk;
+    }
+    try testing.expectError(error.TlsBadRecordMac, dec_c.decrypt(&clear_buf, Record.init(&fake_wire)));
+
+    // Sequence number must NOT have advanced on failed MAC/padding checks,
+    // so the untampered original record still decrypts cleanly.
+    const ct, const clear = try dec_c.decrypt(&clear_buf, Record.init(wire));
+    try testing.expectEqual(.application_data, ct);
+    try testing.expectEqualStrings("abc", clear);
 }

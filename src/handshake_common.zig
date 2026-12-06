@@ -1145,6 +1145,17 @@ pub fn dupeMin(buf: []u8, data: []const u8) []u8 {
     return buf[0..n];
 }
 
+/// Constant-time byte-slice comparison for MACs, Finished verify_data, PSK binders,
+/// and handshake cookies.
+pub fn timingSafeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| {
+        diff |= x ^ y;
+    }
+    return diff == 0;
+}
+
 const Ffdhe2048 = @import("ffdhe.zig").KeyPair;
 
 pub const DhKeyPair = struct {
