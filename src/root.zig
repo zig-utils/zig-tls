@@ -709,6 +709,54 @@ test "NonBlock TLS 1.3 ALPN negotiation follows RFC 7301 and preserves protocol 
     try testing.expectEqualStrings("h2", srv.selectedAlpn().?);
 }
 
+test "PQ server with send_hello_retry_for_preferred_group does not HRR classical-only client" {
+    const testing = @import("std").testing;
+    // Classical-only client talking to PQ-enabled server (with default HRR enabled)
+    // must fall back cleanly to x25519 without receiving an impossible HRR for X25519MLKEM768.
+    var cli = nonblock.Client.init(.{
+        .host = "localhost",
+        .root_ca = .empty,
+        .insecure_skip_verify = true,
+        .named_groups = config.named_groups.classical,
+        .cipher_suites = config.cipher_suites.tls13,
+    });
+    var srv = nonblock.Server.init(.{
+        .auth = null,
+        .enable_post_quantum = true,
+        .send_hello_retry_for_preferred_group = true,
+    });
+    try pumpNonblockHandshake(&cli, &srv);
+    try testing.expect(cli.done());
+    try testing.expect(srv.done());
+    try testing.expectEqual(config.NamedGroup.x25519, srv.inner.named_group);
+    try testing.expect(!srv.inner.hello_retry_sent);
+}
+
+test "RFC 8446 message_hash transcript replacement matches spec vector" {
+    const testing = @import("std").testing;
+    const Transcript = @import("transcript.zig").Transcript;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+
+    const ch1 = "synthetic-client-hello-1";
+    const hrr = "synthetic-hello-retry-request";
+
+    var t: Transcript = .{};
+    t.update(ch1);
+    t.replaceWithMessageHash();
+    t.update(hrr);
+
+    // Expected: SHA256( 0xfe || 0x00 0x00 0x20 || SHA256(ch1) || hrr )
+    var ch1_digest: [32]u8 = undefined;
+    Sha256.hash(ch1, &ch1_digest, .{});
+    var expected_h = Sha256.init(.{});
+    expected_h.update(&[_]u8{ 0xfe, 0x00, 0x00, 0x20 });
+    expected_h.update(&ch1_digest);
+    expected_h.update(hrr);
+    const expected = expected_h.finalResult();
+
+    try testing.expectEqualSlices(u8, &expected, t.peek());
+}
+
 test "nonblock handshake and connection" {
     const testing = @import("std").testing;
 

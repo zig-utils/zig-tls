@@ -431,13 +431,15 @@ pub const Handshake = struct {
         try h.output.flush();
 
         try h.readServerFlight1WithOpt(opt); // server flight 1
-        while (h.got_hello_retry) {
+        if (h.got_hello_retry) {
             h.got_hello_retry = false;
             const retry_group = h.hello_retry_group orelse return error.TlsIllegalParameter;
             try h.makeClientHelloRetry(opt, retry_group, resumption_ticket);
             h.max_client_record_len = @max(h.max_client_record_len, h.output.end);
             try h.output.flush();
             try h.readServerFlight1WithOpt(opt);
+            // RFC 8446 §4.1.4: receiving a second HelloRetryRequest is fatal.
+            if (h.got_hello_retry) return error.TlsUnexpectedMessage;
         }
 
         if (resumption_ticket != null and h.pre_shared_selected_identity == null) {
@@ -649,12 +651,19 @@ pub const Handshake = struct {
     }
 
     fn makeClientHelloRetry(h: *Self, opt: Options, group: proto.NamedGroup, resumption_ticket: ?ResumptionTicket) !void {
+        // RFC 8446 §4.1.4: server's requested group MUST be one the client offered.
+        var offered = false;
+        for (opt.named_groups) |g| {
+            if (g == group) {
+                offered = true;
+                break;
+            }
+        }
+        if (!offered) return error.TlsIllegalParameter;
         const groups = &[_]proto.NamedGroup{group};
         const shared_key = try h.dh_kp.publicKey(group);
         const shared_keys = &[_][]const u8{shared_key};
-        var retry_opt = opt;
-        retry_opt.named_groups = groups;
-        try h.makeClientHelloWithKeys(retry_opt, resumption_ticket, groups, shared_keys);
+        try h.makeClientHelloWithKeys(opt, resumption_ticket, groups, shared_keys);
     }
 
     fn makeClientHelloWithKeys(
@@ -681,7 +690,7 @@ pub const Handshake = struct {
         const ext_len_pos = try w.skip(2);
         try w.extension(.supported_versions, supported_versions);
         try w.extension(.signature_algorithms, common.supported_signature_algorithms);
-        try w.extension(.supported_groups, groups);
+        try w.extension(.supported_groups, opt.named_groups);
         try w.keyShare(groups, shared_keys);
         try w.serverName(opt.host);
         if (opt.alpn_protocols.len > 0) try alpn.writeExtension(&w, opt.alpn_protocols);
@@ -748,6 +757,15 @@ pub const Handshake = struct {
         while (true) {
             var d = try Record.decoder(h.input);
             try d.expectContentType(.handshake);
+            // RFC 8446 §4.4.1: if this ServerHello carries the HelloRetryRequest
+            // magic random, replace ClientHello1 in the transcript with message_hash
+            // BEFORE hashing the HelloRetryRequest itself.
+            if (d.payload.len >= 38 and
+                d.payload[0] == @backingInt(proto.Handshake.server_hello) and
+                mem.eql(u8, d.payload[6..38], &common.hello_retry_request_random))
+            {
+                h.transcript.replaceWithMessageHash();
+            }
             h.transcript.update(d.payload);
             h.max_server_record_len = @max(h.max_server_record_len, d.payload.len + record.header_len);
 

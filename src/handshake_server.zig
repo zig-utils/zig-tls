@@ -171,6 +171,7 @@ pub const Handshake = struct {
     dh_kp_ready: bool = false,
 
     hello_retry_sent: bool = false,
+    client_supports_preferred_group: bool = false,
     hello_retry_cookie: [32]u8 = undefined,
     hello_retry_cookie_len: u8 = 0,
     client_cookie_buf: [256]u8 = undefined,
@@ -195,7 +196,9 @@ pub const Handshake = struct {
 
     fn needsHelloRetry(h: *Self, server_groups: []const proto.NamedGroup) bool {
         if (server_groups.len == 0) return false;
-        return h.named_group != server_groups[0];
+        // Only send HelloRetryRequest if the client actually advertised our preferred
+        // group in supported_groups (otherwise a classical client would fail!).
+        return h.named_group != server_groups[0] and h.client_supports_preferred_group;
     }
 
     fn writeAlert(h: *Self, cph: ?*Cipher, err: anyerror) !void {
@@ -631,6 +634,9 @@ pub const Handshake = struct {
         var hw = w.writerAt(header_pos);
         try hw.recordHeader(.handshake, w.pos() - 5);
         try hw.handshakeRecordHeader(.server_hello, w.pos() - 9);
+        // RFC 8446 §4.4.1: replace ClientHello1 transcript with message_hash(Hash(ClientHello1))
+        // before feeding HelloRetryRequest into the transcript.
+        h.transcript.replaceWithMessageHash();
         h.transcript.update(w.buffered()[record.header_len..]);
         h.output.advance(w.buffered().len);
     }
@@ -1095,6 +1101,7 @@ pub const Handshake = struct {
         var tls_1_2_supported = false;
         var supported_groups_buf: [16]proto.NamedGroup = undefined;
         var supported_groups_len: usize = 0;
+        h.client_supports_preferred_group = false;
 
         // extensions
         const extensions_end_idx = try d.decode(u16) + d.idx;
@@ -1157,7 +1164,10 @@ pub const Handshake = struct {
                             0xff01...0xff02,
                             => {},
                             else => {
-                                // Store supported groups for TLS 1.2 fallback
+                                // Store supported groups for TLS 1.2 fallback & HRR eligibility
+                                if (server_named_groups.len > 0 and named_group == server_named_groups[0]) {
+                                    h.client_supports_preferred_group = true;
+                                }
                                 if (supported_groups_len < supported_groups_buf.len) {
                                     supported_groups_buf[supported_groups_len] = named_group;
                                     supported_groups_len += 1;

@@ -87,6 +87,26 @@ pub const Transcript = struct {
         }
     }
 
+    /// RFC 8446 §4.4.1: Replace the transcript of ClientHello1 with the synthetic
+    /// `message_hash` handshake message (`0xfe || uint24(Hash.length) || Hash(ClientHello1)`)
+    /// before hashing HelloRetryRequest.
+    pub fn replaceWithMessageHash(t: *Transcript) void {
+        const msg_hash_type: u8 = @backingInt(@import("protocol.zig").Handshake.message_hash);
+        inline for (.{ HashTag.sha256, HashTag.sha384, HashTag.sha512 }) |h| {
+            const Hash = switch (h) {
+                .sha256 => Sha256,
+                .sha384 => Sha384,
+                .sha512 => Sha512,
+            };
+            var state = &@field(t, @tagName(h));
+            const digest = state.hash.peek();
+            state.hash = Hash.init(.{});
+            const hdr = [_]u8{ msg_hash_type, 0, 0, @intCast(Hash.digest_length) };
+            state.hash.update(&hdr);
+            state.hash.update(&digest);
+        }
+    }
+
     // tls 1.2 handshake specific
 
     pub fn masterSecret(
