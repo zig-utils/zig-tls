@@ -68,9 +68,9 @@ pub const Connection = struct {
     /// Encrypts and writes single tls record to the stream.
     fn writeRecord(c: *Self, content_type: proto.ContentType, bytes: []const u8) !void {
         assert(bytes.len <= cipher.max_cleartext_len);
-        // If key update is requested send key update message and update
-        // my encryption keys.
-        if (c.cipher.encryptSeq() >= c.max_encrypt_seq or @atomicLoad(bool, &c.key_update_requested, .monotonic)) {
+        // If key update is requested on a TLS 1.3 connection, send KeyUpdate and
+        // rotate our encryption traffic secret.
+        if (c.cipher.isTls13() and (c.cipher.encryptSeq() >= c.max_encrypt_seq or @atomicLoad(bool, &c.key_update_requested, .monotonic))) {
             @atomicStore(bool, &c.key_update_requested, false, .monotonic);
 
             // If the request_update field is set to "update_requested",
@@ -103,10 +103,13 @@ pub const Connection = struct {
     pub fn next(c: *Self) anyerror!?[]const u8 {
         return c.nextRecord(&.{}) catch |err| {
             if (err == error.EndOfStream) return null;
-            // Write alert on tls errors.
-            // Stream errors return to the caller.
-            if (mem.startsWith(u8, @errorName(err), "Tls"))
-                try c.encryptWrite(.alert, &proto.alertFromError(err));
+            // Write alert on local TLS errors, but never send an alert in
+            // response to a peer alert (RFC 8446 §6).
+            if (mem.startsWith(u8, @errorName(err), "Tls") and
+                !mem.startsWith(u8, @errorName(err), "TlsAlert"))
+            {
+                c.encryptWrite(.alert, &proto.alertFromError(err)) catch {};
+            }
             return err;
         };
     }
@@ -128,6 +131,7 @@ pub const Connection = struct {
             // cleartext starts from the beginning of the buffer, so ciphertext
             // is always ahead of cleartext.
             const cleartext_buf, const local_rec = if (buffer.len >= rec.payload.len) .{ buffer, rec } else blk: {
+                if (rec.buffer.len > c.decrypt_buf.len) return error.TlsRecordOverflow;
                 @memcpy(c.decrypt_buf[0..rec.buffer.len], rec.buffer);
                 break :blk .{ c.decrypt_buf[0..rec.buffer.len], Record.init(c.decrypt_buf[0..rec.buffer.len]) };
             };
@@ -136,9 +140,11 @@ pub const Connection = struct {
             switch (content_type) {
                 .application_data => {},
                 .handshake => {
+                    if (cleartext.len == 0) return error.TlsDecodeError;
                     const handshake_type: proto.Handshake = @fromBackingInt(@intCast(cleartext[0]));
                     switch (handshake_type) {
                         .new_session_ticket => {
+                            if (!c.cipher.isTls13()) return error.TlsUnexpectedMessage;
                             // secret_idx is null on TLS 1.2 connections; a server
                             // sending NewSessionTicket there must not panic us.
                             if (c.session_resumption) |r| {
@@ -149,7 +155,9 @@ pub const Connection = struct {
                             continue;
                         },
                         .key_update => {
-                            if (cleartext.len != 5) return error.TlsDecodeError;
+                            if (!c.cipher.isTls13()) return error.TlsUnexpectedMessage;
+                            if (cleartext.len != 5 or cleartext[1] != 0 or cleartext[2] != 0 or cleartext[3] != 1)
+                                return error.TlsDecodeError;
                             // rfc: Upon receiving a KeyUpdate, the receiver MUST
                             // update its receiving keys.
                             try c.cipher.keyUpdateDecrypt();
@@ -164,7 +172,9 @@ pub const Connection = struct {
                             // this record is handled read next
                             continue;
                         },
-                        else => {},
+                        // Reject renegotiation / unexpected post-handshake messages
+                        // rather than leaking them as application data.
+                        else => return error.TlsUnexpectedMessage,
                     }
                 },
                 .alert => {
@@ -187,6 +197,13 @@ pub const Connection = struct {
     pub fn close(c: *Self) anyerror!void {
         if (c.received_close_notify) return;
         try c.writeRecord(.alert, &proto.Alert.closeNotify());
+    }
+
+    /// Securely zeroize active traffic keys and decrypt scratch buffer.
+    pub fn deinit(c: *Self) void {
+        c.cipher.zeroize();
+        std.crypto.secureZero(u8, &c.decrypt_buf);
+        c.cleartext_buf = &.{};
     }
 
     // write/read
@@ -216,8 +233,11 @@ pub const Connection = struct {
         if (c.cleartext_buf.len == 0) {
             const cleartext = c.nextRecord(buffer) catch |err| {
                 if (err == error.EndOfStream) return 0;
-                if (mem.startsWith(u8, @errorName(err), "Tls"))
-                    try c.encryptWrite(.alert, &proto.alertFromError(err));
+                if (mem.startsWith(u8, @errorName(err), "Tls") and
+                    !mem.startsWith(u8, @errorName(err), "TlsAlert"))
+                {
+                    c.encryptWrite(.alert, &proto.alertFromError(err)) catch {};
+                }
                 return err;
             };
             if (cleartext.ptr == buffer.ptr) {
@@ -670,6 +690,11 @@ pub const NonBlock = struct {
     pub fn close(self: *Self, ciphertext: []u8) ![]const u8 {
         return try self.inner.cipher.encrypt(ciphertext, .alert, &proto.Alert.closeNotify());
     }
+
+    /// Securely erase active session keys and decrypt buffers.
+    pub fn deinit(self: *Self) void {
+        self.inner.deinit();
+    }
 };
 
 test "nonblock encrypt" {
@@ -761,4 +786,39 @@ test "nonblock decrypt accepts fragmented padded TLS 1.3 SMTP records" {
     try testing.expectEqual(encrypted.len, result.ciphertext_pos);
     try testing.expectEqualSlices(u8, content, result.cleartext);
     try testing.expect(!result.closed);
+}
+
+test "connection rejects empty or unexpected post-handshake messages and malformed KeyUpdate" {
+    var cli_cipher, const srv_cipher = cipher.testCiphers();
+    var srv_conn = NonBlock.init(srv_cipher);
+    defer srv_conn.deinit();
+
+    var wire: [256]u8 = undefined;
+    var clear: [256]u8 = undefined;
+
+    // 1. Empty handshake record must return TlsDecodeError (never OOB panic).
+    const empty_hs = try cli_cipher.encrypt(&wire, .handshake, "");
+    try testing.expectError(error.TlsDecodeError, srv_conn.decrypt(empty_hs, &clear));
+
+    // Re-init fresh cipher pair (seq stayed synchronized on fresh pair) for next checks.
+    var cli2, const srv2 = cipher.testCiphers();
+    var srv_conn2 = NonBlock.init(srv2);
+    defer srv_conn2.deinit();
+
+    // 2. Rogue post-handshake ClientHello (renegotiation attempt) must be rejected.
+    const rogue_ch = try cli2.encrypt(&wire, .handshake, &[_]u8{ 1, 0, 0, 0 });
+    try testing.expectError(error.TlsUnexpectedMessage, srv_conn2.decrypt(rogue_ch, &clear));
+
+    // 3. Malformed KeyUpdate with wrong 24-bit length field must be rejected.
+    var cli3, const srv3 = cipher.testCiphers();
+    var srv_conn3 = NonBlock.init(srv3);
+    defer srv_conn3.deinit();
+    const bad_ku = try cli3.encrypt(&wire, .handshake, &[_]u8{ 24, 0, 0, 99, 0 });
+    try testing.expectError(error.TlsDecodeError, srv_conn3.decrypt(bad_ku, &clear));
+
+    // 4. Connection.deinit zeroes active symmetric keys.
+    srv_conn3.deinit();
+    const zeros: [32]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &zeros, &srv_conn3.inner.cipher.AES_256_GCM_SHA384.encrypt_key);
+    try testing.expectEqualSlices(u8, &zeros, &srv_conn3.inner.cipher.AES_256_GCM_SHA384.decrypt_key);
 }

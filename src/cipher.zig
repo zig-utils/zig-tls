@@ -285,6 +285,34 @@ pub const Cipher = union(CipherSuite) {
         };
     }
 
+    pub fn isTls13(c: Cipher) bool {
+        return switch (c) {
+            .AES_128_GCM_SHA256,
+            .AES_256_GCM_SHA384,
+            .CHACHA20_POLY1305_SHA256,
+            .AEGIS_128L_SHA256,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Securely erase all symmetric keys, IVs, and traffic secrets in memory.
+    pub fn zeroize(c: *Cipher) void {
+        switch (c.*) {
+            inline else => |*f| {
+                const T = @TypeOf(f.*);
+                if (@hasField(T, "encrypt_key")) crypto.secureZero(u8, &f.encrypt_key);
+                if (@hasField(T, "decrypt_key")) crypto.secureZero(u8, &f.decrypt_key);
+                if (@hasField(T, "encrypt_iv")) crypto.secureZero(u8, &f.encrypt_iv);
+                if (@hasField(T, "decrypt_iv")) crypto.secureZero(u8, &f.decrypt_iv);
+                if (@hasField(T, "encrypt_secret")) crypto.secureZero(u8, &f.encrypt_secret);
+                if (@hasField(T, "decrypt_secret")) crypto.secureZero(u8, &f.decrypt_secret);
+                if (@hasField(T, "encrypt_npub")) crypto.secureZero(u8, &f.encrypt_npub);
+                if (@hasField(T, "decrypt_npub")) crypto.secureZero(u8, &f.decrypt_npub);
+            },
+        }
+    }
+
     pub fn keyUpdateEncrypt(c: *Cipher) !void {
         return switch (c.*) {
             inline .AES_128_GCM_SHA256,

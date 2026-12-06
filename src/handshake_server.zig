@@ -211,6 +211,12 @@ pub const Handshake = struct {
 
     pub fn handshake(h: *Self, opt_in: Options) !Cipher {
         h.initKeys(opt_in);
+        defer {
+            h.dh_kp.zeroize();
+            h.transcript.zeroize();
+            crypto.secureZero(u8, &h.master_secret);
+            crypto.secureZero(u8, &h.key_material);
+        }
         var opt = opt_in;
 
         h.readClientHello(opt, opt.effectiveNamedGroups()) catch |err| {

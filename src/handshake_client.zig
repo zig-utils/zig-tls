@@ -410,6 +410,12 @@ pub const Handshake = struct {
                 null;
 
         defer h.updateDiagnostic(opt, resumption_ticket != null);
+        defer {
+            h.dh_kp.zeroize();
+            h.transcript.zeroize();
+            crypto.secureZero(u8, &h.master_secret);
+            crypto.secureZero(u8, &h.key_material);
+        }
         try h.initKeys(opt);
 
         if (resumption_ticket) |ticket| {

@@ -18,6 +18,11 @@ key: union {
 
 const PrivateKey = @This();
 
+/// Securely erase private key material from memory.
+pub fn zeroize(self: *PrivateKey) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(&self.key));
+}
+
 pub fn fromFile(_: Allocator, file: std.Io.File) !PrivateKey {
     // Read file using posix since Zig 0.16 File.reader requires Io context
     const fd = file.handle;

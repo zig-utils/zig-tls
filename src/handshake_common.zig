@@ -322,6 +322,7 @@ pub const CertKeyPair = struct {
     pub fn deinit(c: *CertKeyPair, allocator: mem.Allocator) void {
         if (c.tls13_certificate_msg.len != 0) allocator.free(c.tls13_certificate_msg);
         if (c.ecdsa_p256_w7_table) |w7| ecdsa_p256.W7Table.deinit(allocator, w7);
+        c.key.zeroize();
         c.bundle.deinit(allocator);
     }
 
@@ -1539,6 +1540,17 @@ pub const DhKeyPair = struct {
                 };
             },
         }
+    }
+
+    /// Securely erase ephemeral DH/KEM private keys and derived shared secret buffer.
+    pub fn zeroize(self: *DhKeyPair) void {
+        crypto.secureZero(u8, mem.asBytes(&self.x25519_kp));
+        crypto.secureZero(u8, mem.asBytes(&self.secp256r1_kp));
+        crypto.secureZero(u8, mem.asBytes(&self.secp384r1_kp));
+        crypto.secureZero(u8, mem.asBytes(&self.ml_kem768));
+        crypto.secureZero(u8, mem.asBytes(&self.ml_kem1024));
+        crypto.secureZero(u8, mem.asBytes(&self.ffdhe2048_kp));
+        crypto.secureZero(u8, &self.shared_key_buf);
     }
 };
 

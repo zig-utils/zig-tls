@@ -279,6 +279,21 @@ pub const Transcript = struct {
             else => @compileError("unimplemented"),
         };
     }
+
+    /// Securely erase derived handshake, master, and finished secrets.
+    pub fn zeroize(t: *Transcript) void {
+        inline for (.{ .sha256, .sha384, .sha512 }) |h| {
+            var state = &@field(t, @tagName(h));
+            if (state.handshake_secret) |*s| crypto.secureZero(u8, s);
+            state.handshake_secret = null;
+            if (state.master_secret) |*s| crypto.secureZero(u8, s);
+            state.master_secret = null;
+            crypto.secureZero(u8, &state.server_finished_key);
+            crypto.secureZero(u8, &state.client_finished_key);
+            crypto.secureZero(u8, &state.buffer);
+            crypto.secureZero(u8, &state.peek_buf);
+        }
+    }
 };
 
 fn emptyHashConst(comptime Hash: type) [Hash.digest_length]u8 {
