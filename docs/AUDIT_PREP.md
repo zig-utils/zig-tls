@@ -9,8 +9,8 @@ default TLS stack in Bun.
 - Record layer encryption/decryption (AEAD and CBC)
 - Certificate chain verification
 - Session ticket encryption (RFC 5077 / TLS 1.3 NewSessionTicket)
-- RSA, ECDSA signing and verification
-- Post-quantum hybrid key exchange (ML-KEM-768 + X25519)
+- RSA, ECDSA (P-256/P-384), and Ed25519 signing and verification
+- Post-quantum hybrid key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`)
 
 Out of scope: `node:crypto` EVP layer, QUIC, DTLS, legacy SSLv3.
 
@@ -63,7 +63,7 @@ zig build tls-server -- 9443      # custom port
 
 The embedding API in `src/embed.zig` exposes:
 
-- `zigt_ctx_*` — secure context (cipher list, ALPN, ticket keys, PQ flag)
+- `zigt_ctx_*` — secure context (cipher list, ALPN, ticket keys, PQ/CNSA 2.0 presets, min version, verify toggle)
 - `zigt_conn_*` — per-connection non-blocking handshake
 - Error codes mapped to OpenSSL `SSL_ERROR_WANT_READ/WRITE`
 
