@@ -278,8 +278,52 @@ pub const Handshake = struct {
 
     const Self = @This();
 
+    fn effectiveVersions(opt: Options) !CipherSuite.Versions {
+        const min_v = @backingInt(opt.min_version);
+        const max_v = @backingInt(opt.max_version);
+        if (min_v > max_v) return error.TlsProtocolVersion;
+        const suite_versions = try CipherSuite.versions(opt.cipher_suites);
+        const allow_12 = min_v <= @backingInt(proto.Version.tls_1_2) and
+            max_v >= @backingInt(proto.Version.tls_1_2) and
+            (suite_versions == .tls_1_2 or suite_versions == .both);
+        const allow_13 = min_v <= @backingInt(proto.Version.tls_1_3) and
+            max_v >= @backingInt(proto.Version.tls_1_3) and
+            (suite_versions == .tls_1_3 or suite_versions == .both);
+        if (allow_12 and allow_13) return .both;
+        if (allow_13) return .tls_1_3;
+        if (allow_12) return .tls_1_2;
+        return error.TlsProtocolVersion;
+    }
+
+    fn validateServerHello(h: *const Self, opt: Options) !void {
+        const v = @backingInt(h.tls_version);
+        if (v < @backingInt(opt.min_version) or v > @backingInt(opt.max_version))
+            return error.TlsProtocolVersion;
+
+        // Verify the server selected a cipher suite that the client actually offered
+        // and that matches the negotiated protocol version.
+        if (!cipher_suites.includes(opt.cipher_suites, h.cipher_suite))
+            return error.TlsIllegalParameter;
+        const is_tls13_suite = cipher_suites.includes(cipher_suites.tls13, h.cipher_suite);
+        if ((h.tls_version == .tls_1_3) != is_tls13_suite)
+            return error.TlsIllegalParameter;
+
+        // RFC 8446 §4.1.3 downgrade protection: a TLS 1.3-capable client that
+        // negotiates TLS 1.2 MUST abort with illegal_parameter if the server_random
+        // ends with the TLS 1.2 or TLS 1.1 downgrade sentinel.
+        const offered = try effectiveVersions(opt);
+        if (offered != .tls_1_2 and h.tls_version == .tls_1_2) {
+            const tail = h.server_random[24..32];
+            if (mem.eql(u8, tail, &common.downgrade_tls12_sentinel) or
+                mem.eql(u8, tail, &common.downgrade_tls11_sentinel))
+            {
+                return error.TlsIllegalParameter;
+            }
+        }
+    }
+
     fn initKeys(h: *Self, opt: Options) !void {
-        const tls_versions = try CipherSuite.versions(opt.cipher_suites);
+        const tls_versions = try effectiveVersions(opt);
         if (tls_versions == .tls_1_3) {
             if (CipherSuite.uniformHashTag(opt.cipher_suites)) |tag| h.transcript.use(tag);
         }
@@ -379,14 +423,14 @@ pub const Handshake = struct {
             try h.sendEarlyData(opt, resumption_ticket != null);
         try h.output.flush();
 
-        try h.readServerFlight1(); // server flight 1
+        try h.readServerFlight1WithOpt(opt); // server flight 1
         while (h.got_hello_retry) {
             h.got_hello_retry = false;
             const retry_group = h.hello_retry_group orelse return error.TlsIllegalParameter;
             try h.makeClientHelloRetry(opt, retry_group, resumption_ticket);
             h.max_client_record_len = @max(h.max_client_record_len, h.output.end);
             try h.output.flush();
-            try h.readServerFlight1();
+            try h.readServerFlight1WithOpt(opt);
         }
 
         if (resumption_ticket != null and h.pre_shared_selected_identity == null) {
@@ -439,7 +483,7 @@ pub const Handshake = struct {
     }
 
     fn serverFlight1(h: *Self, opt: Options) !void {
-        try h.readServerFlight1();
+        try h.readServerFlight1WithOpt(opt);
         if (h.pre_shared_selected_identity == null) h.transcript.clearPreSharedSecret();
         h.transcript.use(h.cipher_suite.hash());
         if (h.tls_version == .tls_1_3) {
@@ -513,7 +557,7 @@ pub const Handshake = struct {
 
     fn makeClientHello(h: *Self, opt: Options, resumption_ticket: ?ResumptionTicket) !void {
         // Prepare data
-        const tls_versions = try CipherSuite.versions(opt.cipher_suites);
+        const tls_versions = try effectiveVersions(opt);
         var keys_buf: [8][]const u8 = undefined;
         const shared_keys: []const []const u8 = if (tls_versions != .tls_1_2) brk: {
             if (opt.named_groups.len > keys_buf.len) return error.TlsIllegalParameter;
@@ -613,7 +657,7 @@ pub const Handshake = struct {
         groups: []const proto.NamedGroup,
         shared_keys: []const []const u8,
     ) !void {
-        const tls_versions = try CipherSuite.versions(opt.cipher_suites);
+        const tls_versions = try effectiveVersions(opt);
         const supported_versions = switch (tls_versions) {
             .both => &[_]proto.Version{ .tls_1_3, .tls_1_2 },
             .tls_1_3 => &[_]proto.Version{.tls_1_3},
@@ -688,6 +732,10 @@ pub const Handshake = struct {
     /// return. For TLS 1.2 continue and read certificate, key_exchange
     /// eventual certificate request and hello done messages.
     fn readServerFlight1(h: *Self) !void {
+        return h.readServerFlight1WithOpt(null);
+    }
+
+    fn readServerFlight1WithOpt(h: *Self, opt: ?Options) !void {
         var handshake_states: []const proto.Handshake = &.{.server_hello};
 
         while (true) {
@@ -713,6 +761,7 @@ pub const Handshake = struct {
                     .server_hello => { // server hello, ref: https://datatracker.ietf.org/doc/html/rfc5246#section-7.4.1.3
                         try h.parseServerHello(&d, length);
                         if (h.got_hello_retry) return;
+                        if (opt) |o| try h.validateServerHello(o);
                         if (h.tls_version == .tls_1_3) {
                             if (!d.eof()) return error.TlsIllegalParameter;
                             return; // end of tls 1.3 server flight 1

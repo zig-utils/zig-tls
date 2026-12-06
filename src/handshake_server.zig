@@ -390,6 +390,14 @@ pub const Handshake = struct {
         h.server_pub_key = try common.dupe(&h.server_pub_key_buf, try h.dh_kp.publicKey(h.named_group));
         log.info("TLS 1.2: DH public key generated, len={d}", .{h.server_pub_key.len});
 
+        // RFC 8446 §4.1.3: a TLS 1.3-capable server negotiating TLS 1.2 MUST set
+        // the last 8 bytes of server_random to the downgrade protection sentinel.
+        const server_supports_tls13 = @backingInt(opt.max_version) >= @backingInt(proto.Version.tls_1_3) and
+            ((CipherSuite.versions(opt.cipher_suites) catch .tls_1_2) != .tls_1_2);
+        if (server_supports_tls13) {
+            @memcpy(h.server_random[24..32], &common.downgrade_tls12_sentinel);
+        }
+
         // ServerHello
         {
             log.info("TLS 1.2: making ServerHello", .{});
@@ -986,6 +994,13 @@ pub const Handshake = struct {
     }
 
     fn readClientHello(h: *Self, opt: Options, server_named_groups: []const proto.NamedGroup) !void {
+        const min_v = @backingInt(opt.min_version);
+        const max_v = @backingInt(opt.max_version);
+        if (min_v > max_v) return error.TlsProtocolVersion;
+        const allow_tls13 = min_v <= @backingInt(proto.Version.tls_1_3) and max_v >= @backingInt(proto.Version.tls_1_3);
+        const allow_tls12 = min_v <= @backingInt(proto.Version.tls_1_2) and max_v >= @backingInt(proto.Version.tls_1_2);
+        if (!allow_tls13 and !allow_tls12) return error.TlsProtocolVersion;
+
         const supported_cipher_suites = opt.cipher_suites;
         log.info("readClientHello: starting to parse ClientHello", .{});
         var d = try Record.decoder(h.input);
@@ -1042,7 +1057,9 @@ pub const Handshake = struct {
         try d.skip(2); // compression methods
 
         var key_share_received = false;
+        var supported_versions_present = false;
         var tls_1_3_supported = false;
+        var tls_1_2_supported = false;
         var supported_groups_buf: [16]proto.NamedGroup = undefined;
         var supported_groups_len: usize = 0;
 
@@ -1054,16 +1071,23 @@ pub const Handshake = struct {
 
             switch (extension_type) {
                 .supported_versions => {
+                    supported_versions_present = true;
                     const end_idx = try d.decode(u8) + d.idx;
                     while (d.idx < end_idx) {
                         const version = try d.decode(proto.Version);
                         if (version == proto.Version.tls_1_3) {
                             tls_1_3_supported = true;
+                        } else if (version == proto.Version.tls_1_2) {
+                            tls_1_2_supported = true;
                         }
                     }
                 },
                 .key_share => {
                     if (extension_len == 0) return error.TlsDecodeError;
+                    if (!allow_tls13) {
+                        try d.skip(extension_len);
+                        continue;
+                    }
                     key_share_received = true;
                     var selected_named_group_idx = server_named_groups.len;
                     const end_idx = try d.decode(u16) + d.idx;
@@ -1220,14 +1244,18 @@ pub const Handshake = struct {
             }
         }
 
-        // Determine TLS version based on client capabilities
-        log.info("readClientHello: tls_1_3_supported={}, key_share_received={}, supported_groups_len={}", .{ tls_1_3_supported, key_share_received, supported_groups_len });
-        if (tls_1_3_supported and key_share_received and @backingInt(tls13_cipher) != 0) {
+        // Per RFC 8446 §4.2.1, when supported_versions is absent the client is a
+        // legacy TLS 1.2 client (legacy_version == 0x0303 verified above).
+        const client_allows_tls12 = !supported_versions_present or tls_1_2_supported;
+
+        // Determine TLS version based on client capabilities and server version bounds
+        log.info("readClientHello: tls_1_3_supported={}, tls_1_2_allowed={}, key_share_received={}, supported_groups_len={}", .{ tls_1_3_supported, client_allows_tls12, key_share_received, supported_groups_len });
+        if (allow_tls13 and tls_1_3_supported and key_share_received and @backingInt(tls13_cipher) != 0) {
             // TLS 1.3 handshake - requires TLS 1.3 cipher
             h.tls_version = .tls_1_3;
             h.cipher_suite = tls13_cipher;
             if (@backingInt(h.named_group) == 0) return error.TlsIllegalParameter;
-        } else if (@backingInt(tls12_cipher) != 0) {
+        } else if (allow_tls12 and client_allows_tls12 and @backingInt(tls12_cipher) != 0) {
             // TLS 1.2 handshake - need to select named group from supported_groups
             h.tls_version = .tls_1_2;
             h.cipher_suite = tls12_cipher;
@@ -1258,6 +1286,8 @@ pub const Handshake = struct {
                 if (@backingInt(h.named_group) == 0) return error.TlsIllegalParameter;
             }
             log.info("TLS 1.2 readClientHello: selected named_group={x}", .{@backingInt(h.named_group)});
+        } else if ((!allow_tls13 and !client_allows_tls12) or (!allow_tls12 and !tls_1_3_supported)) {
+            return error.TlsProtocolVersion;
         } else {
             // No compatible cipher suite found
             return error.TlsNoSupportedCiphers;

@@ -496,6 +496,83 @@ test "interop: TLS 1.3 post-quantum X25519MLKEM768 handshake and traffic" {
     }
 }
 
+test "min_version/max_version enforcement and RFC 8446 downgrade protection" {
+    const testing = @import("std").testing;
+    const common = @import("handshake_common.zig");
+
+    var sc_buf: [max_ciphertext_record_len]u8 = undefined;
+    var cs_buf: [max_ciphertext_record_len]u8 = undefined;
+
+    // 1. Server with min_version = .tls_1_3 rejects a TLS 1.2-only client.
+    {
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .max_version = .tls_1_2,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .min_version = .tls_1_3,
+            .max_version = .tls_1_3,
+        });
+        const cr = try cli.run(&.{}, &cs_buf);
+        try testing.expectError(error.TlsProtocolVersion, srv.run(cr.send, &sc_buf));
+    }
+
+    // 2. Server with max_version = .tls_1_2 rejects a TLS 1.3-only client.
+    {
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .min_version = .tls_1_3,
+            .max_version = .tls_1_3,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .min_version = .tls_1_2,
+            .max_version = .tls_1_2,
+        });
+        const cr = try cli.run(&.{}, &cs_buf);
+        try testing.expectError(error.TlsProtocolVersion, srv.run(cr.send, &sc_buf));
+    }
+
+    // 3. TLS 1.3-capable server negotiating TLS 1.2 sets RFC 8446 §4.1.3 DOWNGRD\x01
+    // sentinel; a TLS 1.3-capable client detects the downgrade and aborts.
+    {
+        // Step A: Legitimate TLS 1.2-only client triggers server's TLS 1.2 path,
+        // and server stamps DOWNGRD\x01 because server supports TLS 1.3.
+        var cli12 = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .max_version = .tls_1_2,
+        });
+        var srv13 = nonblock.Server.init(.{
+            .auth = null,
+            .min_version = .tls_1_2,
+            .max_version = .tls_1_3,
+        });
+        const cr12 = try cli12.run(&.{}, &cs_buf);
+        const sr12 = try srv13.run(cr12.send, &sc_buf);
+        try testing.expectEqual(config.Version.tls_1_2, srv13.inner.tls_version);
+        try testing.expectEqualSlices(u8, &common.downgrade_tls12_sentinel, srv13.inner.server_random[24..32]);
+
+        // Step B: Feed that downgraded ServerHello to a TLS 1.3-capable client
+        // (simulating a MITM that stripped TLS 1.3 from ClientHello).
+        var cli13 = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .min_version = .tls_1_2,
+            .max_version = .tls_1_3,
+        });
+        _ = try cli13.run(&.{}, &cs_buf);
+        try testing.expectError(error.TlsIllegalParameter, cli13.run(sr12.send, &cs_buf));
+    }
+}
+
 test "nonblock handshake and connection" {
     const testing = @import("std").testing;
 
