@@ -295,6 +295,17 @@ pub const NamedGroup = enum(u16) {
     x25519_ml_kem768 = 0x11EC,
 
     _,
+
+    /// Returns true if this group is a TLS 1.3-only post-quantum hybrid KEM.
+    pub fn isPostQuantum(ng: NamedGroup) bool {
+        return switch (ng) {
+            .x25519_ml_kem768,
+            .x25519_kyber512d00,
+            .x25519_kyber768d00,
+            => true,
+            else => false,
+        };
+    }
 };
 
 pub const KeyUpdateRequest = enum(u8) {

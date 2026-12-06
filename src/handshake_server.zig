@@ -111,7 +111,7 @@ pub const Options = struct {
 };
 
 const default_named_groups = &[_]proto.NamedGroup{ .x25519, .secp256r1, .secp384r1 };
-const pq_named_groups = &[_]proto.NamedGroup{ .x25519, .secp256r1, .secp384r1, .x25519_ml_kem768 };
+const pq_named_groups = &[_]proto.NamedGroup{ .x25519_ml_kem768, .x25519, .secp384r1, .secp256r1 };
 
 pub const ClientAuth = struct {
     /// Set of root certificate authorities that server use when verifying
@@ -346,7 +346,7 @@ pub const Handshake = struct {
     }
 
     fn clientFlight1(h: *Self, opt: Options) !void {
-        try h.readClientHello(opt, opt.named_groups);
+        try h.readClientHello(opt, opt.effectiveNamedGroups());
         if (h.tls_version == .tls_1_3) try h.readEarlyClientData(opt);
     }
 
@@ -748,8 +748,9 @@ pub const Handshake = struct {
         var w: record.Writer = .initFromIo(h.output);
 
         try h.ensureDhKp(opt);
-        h.server_pub_key = try common.dupe(&h.server_pub_key_buf, try h.dh_kp.publicKey(h.named_group));
-        const shared_key = try h.dh_kp.sharedKey(h.named_group, h.client_pub_key);
+        const kex = try h.dh_kp.serverKeyExchange(h.named_group, h.client_pub_key);
+        h.server_pub_key = try common.dupe(&h.server_pub_key_buf, kex.server_share);
+        const shared_key = kex.shared_key;
         {
             const hello = try h.makeServerHello(&w);
             h.transcript.update(hello[record.header_len..]);
@@ -1243,8 +1244,9 @@ pub const Handshake = struct {
 
                 log.info("readClientHello: client_groups count={}, server_named_groups count={}", .{ client_groups.len, server_named_groups.len });
 
-                // Find first matching named group between server and client
+                // Find first matching classical named group between server and client
                 for (server_named_groups) |server_ng| {
+                    if (server_ng.isPostQuantum()) continue;
                     for (client_groups) |client_ng| {
                         if (server_ng == client_ng) {
                             h.named_group = server_ng;

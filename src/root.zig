@@ -349,6 +349,67 @@ test "interop: TLS 1.3 cert handshake with OCSP staple" {
     try testing.expect(cli.cipher() != null);
 }
 
+test "interop: TLS 1.3 post-quantum X25519MLKEM768 handshake and traffic" {
+    const testing = @import("std").testing;
+    var cs_buf: [max_ciphertext_record_len]u8 = undefined;
+    var sc_buf: [max_ciphertext_record_len]u8 = undefined;
+
+    // 1. Server with enable_post_quantum = true prefers X25519MLKEM768 over classical x25519.
+    {
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .enable_post_quantum = true,
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.x25519_ml_kem768, srv.inner.named_group);
+        try testing.expectEqual(config.NamedGroup.x25519_ml_kem768, cli.inner.named_group.?);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "post-quantum TLS 1.3 X25519MLKEM768 payload";
+        const enc = try c_conn.encrypt(msg, &cs_buf);
+        const dec = try s_conn.decrypt(enc.ciphertext, &sc_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+
+    // 2. Solo .x25519_ml_kem768 group (without separate .x25519) still initializes X25519 keys cleanly.
+    {
+        const pq_only = &[_]config.NamedGroup{.x25519_ml_kem768};
+        var cli = nonblock.Client.init(.{
+            .host = "localhost",
+            .root_ca = .empty,
+            .insecure_skip_verify = true,
+            .named_groups = pq_only,
+            .cipher_suites = &[_]config.CipherSuite{.AES_256_GCM_SHA384},
+        });
+        var srv = nonblock.Server.init(.{
+            .auth = null,
+            .named_groups = pq_only,
+            .cipher_suites = &[_]config.CipherSuite{.AES_256_GCM_SHA384},
+            .send_hello_retry_for_preferred_group = false,
+        });
+        try pumpNonblockHandshake(&cli, &srv);
+        try testing.expect(cli.done());
+        try testing.expect(srv.done());
+        try testing.expectEqual(config.NamedGroup.x25519_ml_kem768, srv.inner.named_group);
+
+        var c_conn = nonblock.Connection.init(cli.cipher().?);
+        var s_conn = nonblock.Connection.init(srv.cipher().?);
+        const msg = "CNSA-style AES-256-GCM over X25519MLKEM768";
+        const enc = try s_conn.encrypt(msg, &sc_buf);
+        const dec = try c_conn.decrypt(enc.ciphertext, &cs_buf);
+        try testing.expectEqualStrings(msg, dec.cleartext);
+    }
+}
+
 test "nonblock handshake and connection" {
     const testing = @import("std").testing;
 

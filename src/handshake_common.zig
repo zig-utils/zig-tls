@@ -19,6 +19,7 @@ const EcdsaP256Sha256 = ecdsa_p256.EcdsaP256Sha256;
 const EcdsaP384Sha384 = crypto.sign.ecdsa.EcdsaP384Sha384;
 const MLKem768 = crypto.kem.ml_kem.MLKem768;
 const ocsp_mod = @import("ocsp.zig");
+const rng = @import("random.zig");
 
 pub const supported_signature_algorithms = &[_]proto.SignatureScheme{
     .ecdsa_secp256r1_sha256,
@@ -1156,15 +1157,28 @@ pub const DhKeyPair = struct {
         if (named_groups.len == 1 and named_groups[0] == .x25519)
             return initX25519(seed[0..x25519_seed_len].*);
         var kp: DhKeyPair = .{};
+        var x25519_ready = false;
         for (named_groups) |ng|
             switch (ng) {
-                .x25519 => kp.x25519_kp = .{
-                    .secret_key = seed[0..][0..X25519.seed_length].*,
-                    .public_key = x25519_base.recoverPublicKey(seed[0..][0..X25519.seed_length].*),
+                .x25519 => if (!x25519_ready) {
+                    kp.x25519_kp = .{
+                        .secret_key = seed[0..][0..X25519.seed_length].*,
+                        .public_key = x25519_base.recoverPublicKey(seed[0..][0..X25519.seed_length].*),
+                    };
+                    x25519_ready = true;
                 },
                 .secp256r1 => kp.secp256r1_kp = try EcdsaP256Sha256.KeyPair.generateDeterministic(seed[32..][0..EcdsaP256Sha256.KeyPair.seed_length].*),
                 .secp384r1 => kp.secp384r1_kp = try EcdsaP384Sha384.KeyPair.generateDeterministic(seed[32 + 32 ..][0..EcdsaP384Sha384.KeyPair.seed_length].*),
-                .x25519_ml_kem768 => kp.ml_kem768 = try MLKem768.KeyPair.generateDeterministic(seed[32 + 32 + 48 + 64 ..][0..MLKem768.seed_length].*),
+                .x25519_ml_kem768 => {
+                    if (!x25519_ready) {
+                        kp.x25519_kp = .{
+                            .secret_key = seed[0..][0..X25519.seed_length].*,
+                            .public_key = x25519_base.recoverPublicKey(seed[0..][0..X25519.seed_length].*),
+                        };
+                        x25519_ready = true;
+                    }
+                    kp.ml_kem768 = try MLKem768.KeyPair.generateDeterministic(seed[32 + 32 + 48 + 64 ..][0..MLKem768.seed_length].*);
+                },
                 .ffdhe2048 => kp.ffdhe2048_kp = try Ffdhe2048.generateDeterministic(seed[32 + 32 + 48 + 64 + 64 ..][0..32].*),
                 .x448, .secp521r1 => return error.TlsIllegalParameter,
                 else => return error.TlsIllegalParameter,
@@ -1239,6 +1253,54 @@ pub const DhKeyPair = struct {
             .x448, .secp521r1 => return error.TlsIllegalParameter,
             else => return error.TlsIllegalParameter,
         };
+    }
+
+    pub const ServerKeyExchange = struct {
+        server_share: []const u8,
+        shared_key: []const u8,
+    };
+
+    /// Server-side TLS 1.3 key exchange: for hybrid ML-KEM groups, encapsulates
+    /// against the client's encapsulation key and combines with ECDHE; for
+    /// classical groups, returns the server's ephemeral public share and DH secret.
+    pub fn serverKeyExchange(self: *DhKeyPair, named_group: proto.NamedGroup, client_share: []const u8) !ServerKeyExchange {
+        switch (named_group) {
+            .x25519_ml_kem768 => {
+                const pk_len = MLKem768.PublicKey.encoded_length;
+                const ct_len = MLKem768.ciphertext_length;
+                const expected_client_len = pk_len + X25519.public_length;
+                if (client_share.len != expected_client_len) return error.TlsIllegalParameter;
+
+                const client_kem_pk = MLKem768.PublicKey.fromBytes(client_share[0..pk_len]) catch
+                    return error.TlsIllegalParameter;
+                var encaps_seed: [MLKem768.encaps_seed_length]u8 = undefined;
+                rng.fill(&encaps_seed);
+                defer crypto.secureZero(u8, &encaps_seed);
+                const enc = client_kem_pk.encapsDeterministic(&encaps_seed);
+
+                const xsk = X25519.scalarmult(
+                    self.x25519_kp.secret_key,
+                    client_share[pk_len..expected_client_len].*,
+                ) catch return error.TlsIllegalParameter;
+
+                const server_share_len = ct_len + X25519.public_length;
+                self.ml_kem768_pk_buf[0..server_share_len].* = enc.ciphertext ++ self.x25519_kp.public_key;
+                const shared_len = MLKem768.shared_length + X25519.shared_length;
+                self.shared_key_buf[0..shared_len].* = enc.shared_secret ++ xsk;
+                return .{
+                    .server_share = self.ml_kem768_pk_buf[0..server_share_len],
+                    .shared_key = self.shared_key_buf[0..shared_len],
+                };
+            },
+            else => {
+                const server_share = try self.publicKey(named_group);
+                const shared_key = try self.sharedKey(named_group, client_share);
+                return .{
+                    .server_share = server_share,
+                    .shared_key = shared_key,
+                };
+            },
+        }
     }
 };
 
