@@ -128,7 +128,7 @@ pub const Decoder = struct {
     }
 
     pub fn skip(d: *Decoder, amt: usize) !void {
-        if (d.idx + amt > d.payload.len) return error.TlsDecodeError;
+        if (amt > d.payload.len - d.idx) return error.TlsDecodeError;
         d.idx += amt;
     }
 
@@ -321,19 +321,20 @@ pub const Writer = struct {
             const key = keys[i];
             try w.enumValue(ng);
             try w.int(u16, key.len);
-            try w.inner.writeAll(key);
+            try w.slice(key);
         }
     }
 
     /// Server name extension
     pub fn serverName(w: *Writer, host: []const u8) !void {
+        if (host.len > std.math.maxInt(u16) - 5) return error.TlsIllegalParameter;
         const host_len: u16 = @intCast(host.len);
         try w.enumValue(proto.Extension.server_name);
         try w.int(u16, host_len + 5); // byte length of extension payload
         try w.int(u16, host_len + 3); // server_name_list byte count
-        try w.inner.writeByte(0); // name type
+        try w.byte(0); // name type
         try w.int(u16, host_len);
-        try w.inner.writeAll(host);
+        try w.slice(host);
     }
 
     /// Writes header of the pre shared key extension, without binders
@@ -347,7 +348,7 @@ pub const Writer = struct {
         try w.int(u16, identity.len + binder_len + 4 + 2 + 2);
         try w.int(u16, identity.len + 4 + 2);
         try w.int(u16, identity.len);
-        try w.inner.writeAll(identity);
+        try w.slice(identity);
         try w.int(u32, obfuscated_age);
     }
 
@@ -355,7 +356,7 @@ pub const Writer = struct {
     pub fn preSharedKeyBinder(w: *Writer, binder: []const u8) !void {
         try w.int(u16, binder.len + 1);
         try w.int(u8, binder.len);
-        try w.inner.writeAll(binder);
+        try w.slice(binder);
     }
 
     /// tls record
