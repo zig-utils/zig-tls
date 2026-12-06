@@ -797,4 +797,6 @@ test {
     _ = @import("crypto/ecdsa_p256.zig");
     _ = @import("rsa/rsa.zig");
     _ = @import("ocsp.zig");
+    _ = @import("random.zig");
+    _ = @import("embed.zig");
 }

@@ -31,6 +31,8 @@ pub const Connection = struct {
     conn: ?tls.nonblock.Connection = null,
     handshake_done: bool = false,
     alpn_protocol: ?[]const u8 = null,
+    alpn_buf: [256:0]u8 = @splat(0),
+    has_alpn_z: bool = false,
     last_error: ?anyerror = null,
     send_len: usize = 0,
 };
@@ -64,7 +66,50 @@ export fn zigt_ctx_set_host(ctx: ?*Context, host: [*:0]const u8) void {
 }
 
 export fn zigt_ctx_set_post_quantum(ctx: ?*Context, enabled: bool) void {
-    if (ctx) |c| c.server_opt.enable_post_quantum = enabled;
+    if (ctx) |c| {
+        c.server_opt.enable_post_quantum = enabled;
+        c.client_opt.named_groups = if (enabled)
+            tls.config.named_groups.post_quantum
+        else
+            tls.config.named_groups.classical;
+    }
+}
+
+export fn zigt_ctx_set_cnsa2(ctx: ?*Context, enabled: bool) void {
+    if (ctx) |c| {
+        if (enabled) {
+            c.server_opt.enable_post_quantum = false;
+            c.server_opt.named_groups = tls.config.named_groups.cnsa2;
+            c.server_opt.cipher_suites = tls.config.cipher_suites.cnsa2;
+            c.server_opt.min_version = .tls_1_3;
+            c.client_opt.named_groups = tls.config.named_groups.cnsa2;
+            c.client_opt.cipher_suites = tls.config.cipher_suites.cnsa2;
+            c.client_opt.min_version = .tls_1_3;
+        } else {
+            c.server_opt.named_groups = tls.config.named_groups.classical;
+            c.server_opt.cipher_suites = tls.config.cipher_suites.secure;
+            c.server_opt.min_version = .tls_1_2;
+            c.client_opt.named_groups = tls.config.named_groups.classical;
+            c.client_opt.cipher_suites = tls.config.cipher_suites.secure;
+            c.client_opt.min_version = .tls_1_2;
+        }
+    }
+}
+
+export fn zigt_ctx_set_min_version(ctx: ?*Context, version: u16) Error {
+    const c = ctx orelse return .ssl;
+    const v: tls.config.Version = switch (version) {
+        0x0303 => .tls_1_2,
+        0x0304 => .tls_1_3,
+        else => return .ssl,
+    };
+    c.client_opt.min_version = v;
+    c.server_opt.min_version = v;
+    return .ok;
+}
+
+export fn zigt_ctx_set_verify(ctx: ?*Context, verify: bool) void {
+    if (ctx) |c| c.client_opt.insecure_skip_verify = !verify;
 }
 
 export fn zigt_ctx_set_ticket_keys(ctx: ?*Context, keys: *const [48]u8) void {
@@ -91,7 +136,10 @@ export fn zigt_conn_create(ctx: ?*Context) ?*Connection {
 }
 
 export fn zigt_conn_destroy(conn: ?*Connection) void {
-    if (conn) |c| c.ctx.allocator.destroy(c);
+    if (conn) |c| {
+        if (c.client) |*cli| cli.deinit();
+        c.ctx.allocator.destroy(c);
+    }
 }
 
 export fn zigt_conn_handshake_done(conn: ?*Connection) bool {
@@ -101,9 +149,21 @@ export fn zigt_conn_handshake_done(conn: ?*Connection) bool {
 
 export fn zigt_conn_get_alpn(conn: ?*Connection) ?[*:0]const u8 {
     if (conn) |c| {
-        if (c.alpn_protocol) |p| return @ptrCast(p.ptr);
+        if (c.has_alpn_z) return &c.alpn_buf;
     }
     return null;
+}
+
+fn cacheAlpn(c: *Connection, proto_opt: ?[]const u8) void {
+    c.alpn_protocol = proto_opt;
+    c.has_alpn_z = false;
+    if (proto_opt) |p| {
+        if (p.len < c.alpn_buf.len) {
+            @memcpy(c.alpn_buf[0..p.len], p);
+            c.alpn_buf[p.len] = 0;
+            c.has_alpn_z = true;
+        }
+    }
 }
 
 export fn zigt_conn_do_handshake(
@@ -126,7 +186,7 @@ export fn zigt_conn_do_handshake(
             if (cli.done()) {
                 c.handshake_done = true;
                 c.conn = tls.nonblock.Connection.init(cli.cipher().?);
-                c.alpn_protocol = cli.selectedAlpn();
+                cacheAlpn(c, cli.selectedAlpn());
             }
         } else if (c.server) |*srv| {
             const result = srv.run(data, out) catch |err| {
@@ -137,7 +197,7 @@ export fn zigt_conn_do_handshake(
             if (srv.done()) {
                 c.handshake_done = true;
                 c.conn = tls.nonblock.Connection.init(srv.cipher().?);
-                c.alpn_protocol = srv.selectedAlpn();
+                cacheAlpn(c, srv.selectedAlpn());
             }
         } else return .ssl;
 
@@ -157,4 +217,43 @@ fn mapError(err: anyerror) Error {
         error.OutputBufferUndersize => .want_write,
         else => .ssl,
     };
+}
+
+test "embed C API post-quantum and CNSA 2.0 configuration" {
+    const cli_ctx = zigt_ctx_create(.client) orelse return error.OutOfMemory;
+    defer zigt_ctx_destroy(cli_ctx);
+    const srv_ctx = zigt_ctx_create(.server) orelse return error.OutOfMemory;
+    defer zigt_ctx_destroy(srv_ctx);
+
+    zigt_ctx_set_post_quantum(cli_ctx, true);
+    zigt_ctx_set_post_quantum(srv_ctx, true);
+    try std.testing.expectEqual(Error.ok, zigt_ctx_set_min_version(cli_ctx, 0x0304));
+    try std.testing.expectEqual(Error.ok, zigt_ctx_set_min_version(srv_ctx, 0x0304));
+    try std.testing.expectEqual(Error.ssl, zigt_ctx_set_min_version(cli_ctx, 0x0301));
+    try std.testing.expect(srv_ctx.server_opt.enable_post_quantum);
+    try std.testing.expectEqual(tls.config.NamedGroup.x25519_ml_kem768, cli_ctx.client_opt.named_groups[0]);
+
+    zigt_ctx_set_cnsa2(cli_ctx, true);
+    zigt_ctx_set_cnsa2(srv_ctx, true);
+    try std.testing.expectEqual(tls.config.NamedGroup.secp384r1_ml_kem1024, cli_ctx.client_opt.named_groups[0]);
+    try std.testing.expectEqual(tls.config.CipherSuite.AES_256_GCM_SHA384, srv_ctx.server_opt.cipher_suites[0]);
+
+    const cli = zigt_conn_create(cli_ctx) orelse return error.OutOfMemory;
+    defer zigt_conn_destroy(cli);
+    const srv = zigt_conn_create(srv_ctx) orelse return error.OutOfMemory;
+    defer zigt_conn_destroy(srv);
+
+    var cs_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var sc_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+    try std.testing.expectEqual(Error.ok, zigt_conn_do_handshake(cli, &.{}, 0, &cs_buf, cs_buf.len));
+    const c_len = zigt_conn_get_send_len(cli);
+    try std.testing.expect(c_len > 0);
+    try std.testing.expectEqual(Error.ok, zigt_conn_do_handshake(srv, &cs_buf, c_len, &sc_buf, sc_buf.len));
+    const s_len = zigt_conn_get_send_len(srv);
+    try std.testing.expect(s_len > 0);
+    try std.testing.expectEqual(Error.ok, zigt_conn_do_handshake(cli, &sc_buf, s_len, &cs_buf, cs_buf.len));
+    const c2_len = zigt_conn_get_send_len(cli);
+    try std.testing.expectEqual(Error.ok, zigt_conn_do_handshake(srv, &cs_buf, c2_len, &sc_buf, sc_buf.len));
+    try std.testing.expect(zigt_conn_handshake_done(cli));
+    try std.testing.expect(zigt_conn_handshake_done(srv));
 }
