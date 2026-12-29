@@ -11,6 +11,7 @@ Pure Zig TLS 1.2/1.3 implementation for SMTP and other protocols.
 - STARTTLS support for protocol upgrades
 - Certificate and private key management (ECDSA P-256/P-384, Ed25519, RSA PKCS#8 & PKCS#1)
 - AES-256-GCM session tickets with key-ring rotation, PSK resumption, and opt-in 0-RTT early data
+- Sessions without sockets, TLS 1.0 to 1.3, for event loops (`tls.session`)
 - OCSP stapling (RSA SHA-256/384/512, ECDSA P-256/P-384, Ed25519)
 
 ## Installation
@@ -59,6 +60,28 @@ const tls_conn = try tls.serverFromStream(stream, .{
 // Read/write through TLS
 const n = try tls_conn.read(buffer);
 try tls_conn.write(data);
+```
+
+### Sessions without sockets
+
+`tls.session` is for an event loop that owns its sockets. A session takes what came in and
+keeps what is to go out, so nothing in it blocks. It also checks certificates against a store,
+resumes sessions, and says what went wrong in the words of OpenSSL.
+
+```zig
+const Session = tls.session.Session;
+
+const session = try Session.create(allocator, .server, context, .{});
+defer session.destroy();
+session.start();
+
+session.feed(bytes_from_the_socket);
+if (session.connected()) try session.write("hello");
+
+const out = session.out.slice(); // send these, then:
+session.out.consume(allocator, sent);
+const in = session.plain.slice(); // what the peer wrote; `consume` it as well
+if (session.failure) |failure| std.log.warn("{f}", .{failure});
 ```
 
 ### Client Example
