@@ -69,22 +69,82 @@ const Cbc = struct {
         }
     }
 
-    /// `extra` is hashed as well, after the result is taken: the time then does
-    /// not tell how much of the record was padding (Lucky Thirteen).
-    fn sign(c: *const Cbc, out: *[32]u8, ad: *const [13]u8, data: []const u8, extra: []const u8) void {
+    fn sign(c: *const Cbc, out: *[32]u8, ad: *const [13]u8, data: []const u8) void {
         switch (c.mac) {
             inline .sha1, .sha256 => |m| {
                 const H = if (m == .sha1) Sha1 else Sha256;
                 var st = std.crypto.auth.hmac.Hmac(H).init(c.mac_key[0..H.digest_length]);
                 st.update(ad);
                 st.update(data);
-                var rest = st;
                 st.final(out[0..H.digest_length]);
-                rest.update(extra);
-                std.mem.doNotOptimizeAway(&rest);
             },
             .none => unreachable,
         }
+    }
+
+    /// `sign` of the first `len` bytes of `data`, of which all but the last 255 are sure to count. What is hashed, and
+    /// where it is read, does not depend on `len`: else the time would tell how long the padding is (Lucky Thirteen).
+    fn signSecretLength(c: *const Cbc, out: *[32]u8, ad: *const [13]u8, data: []const u8, len: usize) void {
+        switch (c.mac) {
+            inline .sha1, .sha256 => |m| {
+                const H = if (m == .sha1) Sha1 else Sha256;
+                const n = H.digest_length;
+                var pad: [64]u8 = @splat(0x36);
+                for (pad[0..n], c.mac_key[0..n]) |*x, k| x.* ^= k;
+                var st = H.init(.{});
+                st.update(&pad);
+
+                // The header and the data, then 0x80, zeros, and the number of bits in the last block.
+                const total = ad.len + data.len;
+                const used = ad.len + len;
+                const last = (used + 8) / 64;
+                var length: [8]u8 = undefined;
+                std.mem.writeInt(u64, &length, (64 + used) * 8, .big);
+                const sure = (total - @min(total, 255)) / 64;
+                var words = st.s;
+                @memset(&words, 0);
+                for (0..(total + 8) / 64 + 1) |at| {
+                    var block: [64]u8 = @splat(0);
+                    const from = at * 64;
+                    const head = if (at == 0) ad.len else 0;
+                    @memcpy(block[0..head], ad[0..head]);
+                    if (from < total) {
+                        const part = data[from + head - ad.len .. @min(total, from + 64) - ad.len];
+                        @memcpy(block[head..][0..part.len], part);
+                    }
+                    if (at >= sure) {
+                        const is_last = same(at, last);
+                        for (&block, 0..) |*b, i| {
+                            const pos = from + i;
+                            b.* = (b.* & @as(u8, @truncate(below(pos, used)))) | (0x80 & @as(u8, @truncate(same(pos, used))));
+                            if (i >= 56) b.* |= length[i - 56] & @as(u8, @truncate(is_last));
+                        }
+                        st.update(&block);
+                        for (&words, st.s) |*w, x| w.* |= x & @as(u32, @truncate(is_last));
+                    } else st.update(&block);
+                }
+                var inner: [n]u8 = undefined;
+                for (words, 0..) |w, i| std.mem.writeInt(u32, inner[i * 4 ..][0..4], w, .big);
+
+                for (&pad) |*x| x.* ^= 0x36 ^ 0x5c;
+                st = H.init(.{});
+                st.update(&pad);
+                st.update(&inner);
+                st.final(out[0..n]);
+                std.crypto.secureZero(u8, &pad);
+            },
+            .none => unreachable,
+        }
+    }
+
+    /// All ones if `a` is less than `b`, and else zero, without a branch. Of numbers below 2^63.
+    fn below(a: usize, b: usize) usize {
+        return 0 -% ((a -% b) >> (@bitSizeOf(usize) - 1));
+    }
+
+    fn same(a: usize, b: usize) usize {
+        const x = a ^ b;
+        return ((x | (0 -% x)) >> (@bitSizeOf(usize) - 1)) -% 1;
     }
 };
 
@@ -234,7 +294,7 @@ pub const Protection = struct {
         }
         @memcpy(data[0..plain.len], plain);
         var mac: [32]u8 = undefined;
-        c.sign(&mac, &ad, plain, "");
+        c.sign(&mac, &ad, plain);
         const mac_len = c.macLen();
         @memcpy(data[plain.len..][0..mac_len], mac[0..mac_len]);
         const pad = data[plain.len + mac_len ..];
@@ -316,14 +376,12 @@ pub const Protection = struct {
             b.* = 0;
             const from = room - @min(room, 255);
             for (from..room + 1) |at| {
-                const x = at ^ len;
-                const same: u8 = @truncate(((x | (0 -% x)) >> (@bitSizeOf(usize) - 1)) -% 1);
-                b.* |= data[at + i] & same;
+                b.* |= data[at + i] & @as(u8, @truncate(Cbc.same(at, len)));
             }
         }
         const ad = additionalData(p.sequence, head, len);
         var mac: [32]u8 = undefined;
-        c.sign(&mac, &ad, data[0..len], data[len..]);
+        c.signSecretLength(&mac, &ad, data[0..room], len);
         var diff: u8 = 0;
         for (mac[0..mac_len], given[0..mac_len]) |x, y| diff |= x ^ y;
         if (diff != 0 or ok == 0) return error.BadRecord;
@@ -338,6 +396,26 @@ pub const Protection = struct {
         return ad;
     }
 };
+
+test "the MAC of a secret length is the same MAC" {
+    const t = std.testing;
+    var data: [600]u8 = undefined;
+    random.fill(&data);
+    for ([_]suites.Mac{ .sha1, .sha256 }) |mac| {
+        var c: Cbc = .{ .block = undefined, .mac = mac, .mac_key = undefined, .chained = null };
+        random.fill(&c.mac_key);
+        for ([_]usize{ 0, 1, 42, 43, 51, 64, 115, 254, 255, 256, 310, 600 }) |most| {
+            for (most - @min(most, 255)..most + 1) |len| {
+                const ad = Protection.additionalData(7, &.{ 23, 3, 1 }, len);
+                var expected: [32]u8 = undefined;
+                var actual: [32]u8 = undefined;
+                c.sign(&expected, &ad, data[0..len]);
+                c.signSecretLength(&actual, &ad, data[0..most], len);
+                try t.expectEqualSlices(u8, expected[0..c.macLen()], actual[0..c.macLen()]);
+            }
+        }
+    }
+}
 
 test "every suite opens what it seals" {
     const t = std.testing;
