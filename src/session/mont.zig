@@ -150,8 +150,13 @@ pub fn Modulus(comptime max_limbs: usize) type {
 
         /// Fails when the value is not below n.
         pub fn fromBytes(m: *const Self, big_endian: []const u8) error{TooLarge}!Elem {
+            return m.fromSecret(std.mem.trimStart(u8, big_endian, &.{0}));
+        }
+
+        /// The same in a time that tells nothing about the value, for no more bytes than an `Elem` has.
+        pub fn fromSecret(m: *const Self, big_endian: []const u8) error{TooLarge}!Elem {
             var out: Elem = undefined;
-            load(&out, std.mem.trimStart(u8, big_endian, &.{0})) catch return error.TooLarge;
+            load(&out, big_endian) catch return error.TooLarge;
             var borrow: u1 = 0;
             for (out, m.n) |x, y| _ = subBorrow(x, y, &borrow);
             if (borrow == 0) return error.TooLarge;

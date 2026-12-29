@@ -233,12 +233,12 @@ pub const SecretKey = struct {
             if (Field.isZero(&r)) continue;
             // s = (e + r d) / nonce
             var d: Fe = undefined;
-            f.toMont(&d, &(f.fromBytes(&k.d) catch unreachable));
+            f.toMont(&d, &(f.fromSecret(&k.d) catch unreachable));
             var s: Fe = undefined;
             f.mul(&s, &d, &r);
             f.add(&s, &s, &hashToScalar(f, digest));
             var inv: Fe = undefined;
-            invert(f, &inv, &(f.fromBytes(&nonce.d) catch unreachable));
+            invert(f, &inv, &(f.fromSecret(&nonce.d) catch unreachable));
             const s_bytes = product(f, &inv, &s);
             var out: [2][scalar_len]u8 = undefined;
             mont.store(&out[0], &r);
