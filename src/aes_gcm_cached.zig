@@ -23,7 +23,8 @@ pub fn CachedAesGcm(comptime Aes: type) type {
         hw_htable: if (has_stitched_gcm) [16]hw_gcm.U128 else void = undefined,
         /// GHASH state after the padded 5-byte TLS 1.3 AD block (keyed by record payload length).
         tls13_mac_after_ad: Ghash = undefined,
-        tls13_payload_len: u16 = 0xffff,
+        /// The header that `tls13_mac_after_ad` is for; no record has the first one.
+        tls13_ad: [5]u8 = @splat(0xff),
         tls13_tag_mask_npub: [nonce_length]u8 = @splat(0xff),
         tls13_tag_mask: [16]u8 = undefined,
         tls13_bulk_ivec: [16]u8 = undefined,
@@ -41,7 +42,7 @@ pub fn CachedAesGcm(comptime Aes: type) type {
         fn ensureTls13MacAfterAd(ctx: *@This(), ad: *const [5]u8) void {
             const payload_len = mem.readInt(u16, ad[3..5], .big);
             if (payload_len < tag_length) return;
-            if (ctx.tls13_payload_len == payload_len) return;
+            if (mem.eql(u8, &ctx.tls13_ad, ad)) return;
             var ad_block: [16]u8 = undefined;
             @memcpy(ad_block[0..5], ad);
             @memset(ad_block[5..], 0);
@@ -51,7 +52,7 @@ pub fn CachedAesGcm(comptime Aes: type) type {
             mac.update(&ad_block);
             mac.pad();
             ctx.tls13_mac_after_ad = mac;
-            ctx.tls13_payload_len = payload_len;
+            ctx.tls13_ad = ad.*;
         }
 
         fn ensureTls13TagMask(ctx: *@This(), npub: [nonce_length]u8) void {
@@ -259,7 +260,7 @@ pub fn CachedAesGcm(comptime Aes: type) type {
             crypto.secureZero(u8, mem.asBytes(&ctx.tls13_mac_after_ad));
             crypto.secureZero(u8, &ctx.tls13_tag_mask);
             crypto.secureZero(u8, &ctx.tls13_bulk_ivec);
-            ctx.tls13_payload_len = 0xffff;
+            ctx.tls13_ad = @splat(0xff);
         }
     };
 }
@@ -303,7 +304,22 @@ test "CachedAesGcm encryptTls13 reuses AD mac state" {
     npub[11] +%= 1;
     ctx.encryptTls13(&c2, &tag2, m, &ad, npub);
     try testing.expect(!mem.eql(u8, &tag1, &tag2));
-    try testing.expectEqual(@as(u16, 0x4011), ctx.tls13_payload_len);
+    try testing.expectEqual(@as(u16, 0x4011), mem.readInt(u16, ctx.tls13_ad[3..5], .big));
+}
+
+test "CachedAesGcm authenticates the whole header of every record" {
+    const Cached = CachedAesGcm(crypto.core.aes.Aes128);
+    var ctx = Cached.fromKey(@splat(0x33));
+    const npub: [12]u8 = @splat(0x44);
+    const m = "sixteen bytes!!!";
+    var c: [m.len]u8 = undefined;
+    var out: [m.len]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    const ad: [5]u8 = .{ 0x17, 0x03, 0x03, 0x00, 0x20 };
+    const changed: [5]u8 = .{ 0x17, 0x03, 0x01, 0x00, 0x20 };
+    ctx.encryptTls13(&c, &tag, m, &ad, npub);
+    try ctx.decryptTls13(&out, &c, tag, &ad, npub);
+    try testing.expectError(error.AuthenticationFailed, ctx.decryptTls13(&out, &c, tag, &changed, npub));
 }
 
 test "CachedAesGcm encryptTls13 matches generic" {
