@@ -45,26 +45,44 @@ pub const Reader = struct {
     }
 };
 
+/// Makes room for `n` more, and leaves nothing behind in the memory that the list had before.
+fn reserve(list: *std.ArrayList(u8), gpa: Allocator, n: usize) Allocator.Error!void {
+    if (list.capacity - list.items.len >= n) return;
+    var next: std.ArrayList(u8) = try .initCapacity(gpa, @max(list.items.len + n, list.capacity * 2, 256));
+    next.appendSliceAssumeCapacity(list.items);
+    free(list, gpa);
+    list.* = next;
+}
+
+fn free(list: *std.ArrayList(u8), gpa: Allocator) void {
+    std.crypto.secureZero(u8, list.allocatedSlice());
+    list.clearAndFree(gpa);
+}
+
 pub const Writer = struct {
     gpa: Allocator,
     list: std.ArrayList(u8) = .empty,
 
+    /// What is written may come from the peer: a cookie, or a ticket.
+    pub const Error = Allocator.Error || error{MESSAGE_TOO_LONG};
+
     pub fn deinit(w: *Writer) void {
-        std.crypto.secureZero(u8, w.list.allocatedSlice());
-        w.list.deinit(w.gpa);
+        free(&w.list, w.gpa);
     }
 
     pub fn bytes(w: *Writer, data: []const u8) Allocator.Error!void {
-        try w.list.appendSlice(w.gpa, data);
+        try reserve(&w.list, w.gpa, data.len);
+        w.list.appendSliceAssumeCapacity(data);
     }
 
     pub fn int(w: *Writer, comptime T: type, value: T) Allocator.Error!void {
-        const n = @divExact(@bitSizeOf(T), 8);
-        std.mem.writeInt(T, try w.list.addManyAsArray(w.gpa, n), value, .big);
+        var buf: [@divExact(@bitSizeOf(T), 8)]u8 = undefined;
+        std.mem.writeInt(T, &buf, value, .big);
+        try w.bytes(&buf);
     }
 
-    pub fn vec(w: *Writer, comptime T: type, data: []const u8) Allocator.Error!void {
-        try w.int(T, @intCast(data.len));
+    pub fn vec(w: *Writer, comptime T: type, data: []const u8) Error!void {
+        try w.int(T, std.math.cast(T, data.len) orelse return error.MESSAGE_TOO_LONG);
         try w.bytes(data);
     }
 
@@ -74,9 +92,10 @@ pub const Writer = struct {
         return w.list.items.len;
     }
 
-    pub fn close(w: *Writer, comptime T: type, at: usize) void {
+    pub fn close(w: *Writer, comptime T: type, at: usize) error{MESSAGE_TOO_LONG}!void {
         const n = @divExact(@bitSizeOf(T), 8);
-        std.mem.writeInt(T, w.list.items[at - n ..][0..n], @intCast(w.list.items.len - at), .big);
+        const len = std.math.cast(T, w.list.items.len - at) orelse return error.MESSAGE_TOO_LONG;
+        std.mem.writeInt(T, w.list.items[at - n ..][0..n], len, .big);
     }
 };
 
@@ -86,8 +105,7 @@ pub const Queue = struct {
     start: usize = 0,
 
     pub fn deinit(q: *Queue, gpa: Allocator) void {
-        std.crypto.secureZero(u8, q.list.allocatedSlice());
-        q.list.deinit(gpa);
+        free(&q.list, gpa);
         q.* = .{};
     }
 
@@ -106,7 +124,8 @@ pub const Queue = struct {
             q.list.items.len = left;
             q.start = 0;
         }
-        return q.list.addManyAsSlice(gpa, n);
+        try reserve(&q.list, gpa, n);
+        return q.list.addManyAsSliceAssumeCapacity(n);
     }
 
     pub fn consume(q: *Queue, gpa: Allocator, n: usize) void {
@@ -115,6 +134,19 @@ pub const Queue = struct {
         q.start = 0;
         q.list.items.len = 0;
         // An idle connection should not hold the buffer of its busiest moment.
-        if (q.list.capacity > 64 * 1024) q.list.clearAndFree(gpa);
+        if (q.list.capacity > 64 * 1024) free(&q.list, gpa);
     }
 };
+
+test "lengths that do not fit are refused" {
+    const t = std.testing;
+    var w: Writer = .{ .gpa = t.allocator };
+    defer w.deinit();
+    const long: [0x10000]u8 = @splat(0);
+    try t.expectError(error.MESSAGE_TOO_LONG, w.vec(u16, &long));
+    const at = try w.open(u16);
+    try w.bytes(long[1..]);
+    try w.close(u16, at);
+    try w.bytes("x");
+    try t.expectError(error.MESSAGE_TOO_LONG, w.close(u16, at));
+}

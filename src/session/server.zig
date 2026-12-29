@@ -337,7 +337,7 @@ fn sendRetry(s: *Session) Error!void {
     try w.int(u16, ext.key_share);
     try w.int(u16, 2);
     try w.int(u16, @backingInt(h.group.?));
-    w.close(u16, extensions);
+    try w.close(u16, extensions);
     try s.finish(at);
     try s.flushFlight();
     if (h.session_id_len > 0) try s.sendChangeCipherSpec();
@@ -367,9 +367,9 @@ fn sendFlight13(s: *Session, m: *const hello.Client, share: []const u8) Error!vo
         const value = try w.open(u16);
         try w.int(u16, @backingInt(h.group.?));
         try w.vec(u16, own);
-        w.close(u16, value);
+        try w.close(u16, value);
         try sendVersion13(s);
-        w.close(u16, extensions);
+        try w.close(u16, extensions);
         try s.finish(at);
     }
     if (h.session_id_len > 0 and !h.retried) try s.sendChangeCipherSpec() else try s.flushFlight();
@@ -384,7 +384,7 @@ fn sendFlight13(s: *Session, m: *const hello.Client, share: []const u8) Error!vo
             try w.vec(u16, "");
         }
         try sendAlpn(s);
-        w.close(u16, extensions);
+        try w.close(u16, extensions);
         try s.finish(at);
     }
     const asks = s.options.request_cert and !s.resumed;
@@ -396,14 +396,14 @@ fn sendFlight13(s: *Session, m: *const hello.Client, share: []const u8) Error!vo
         try w.int(u16, ext.signature_algorithms);
         const value = try w.open(u16);
         try sendSchemes(s);
-        w.close(u16, value);
+        try w.close(u16, value);
         if (s.context.ca_names.items.len > 0) {
             try w.int(u16, ext.certificate_authorities);
             const names = try w.open(u16);
             try sendAuthorities(s);
-            w.close(u16, names);
+            try w.close(u16, names);
         }
-        w.close(u16, extensions);
+        try w.close(u16, extensions);
         try s.finish(at);
     }
     if (!s.resumed) {
@@ -428,14 +428,14 @@ fn sendAlpn(s: *Session) Error!void {
     const value = try w.open(u16);
     const list = try w.open(u16);
     try w.vec(u8, s.alpn);
-    w.close(u16, list);
-    w.close(u16, value);
+    try w.close(u16, list);
+    try w.close(u16, value);
 }
 
 fn sendSchemes(s: *Session) Error!void {
     const list = try s.flight.open(u16);
     for (s.context.sigalgs) |x| try s.flight.int(u16, x);
-    s.flight.close(u16, list);
+    try s.flight.close(u16, list);
 }
 
 fn sendAuthorities(s: *Session) Error!void {
@@ -445,7 +445,7 @@ fn sendAuthorities(s: *Session) Error!void {
         if (w.list.items.len - list + name.len > 0xf000) break;
         try w.vec(u16, name);
     }
-    w.close(u16, list);
+    try w.close(u16, list);
 }
 
 pub fn sendTickets13(s: *Session) Error!void {
@@ -532,7 +532,7 @@ fn start12(s: *Session, m: *const hello.Client) Error!void {
         try w.vec(u16, "");
     }
     try sendAlpn(s);
-    if (w.list.items.len == extensions) w.list.items.len -= 2 else w.close(u16, extensions);
+    if (w.list.items.len == extensions) w.list.items.len -= 2 else try w.close(u16, extensions);
     try s.finish(at);
 
     if (s.resumed) {

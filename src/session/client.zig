@@ -71,7 +71,7 @@ fn writeHello(s: *Session) Error!void {
         if (suite.minVersion() <= c.max_version) try w.int(u16, suite.id);
     };
     if (w.list.items.len == list) return error.NO_CIPHERS_AVAILABLE;
-    w.close(u16, list);
+    try w.close(u16, list);
     try w.vec(u8, &.{0});
 
     const extensions = try w.open(u16);
@@ -81,8 +81,8 @@ fn writeHello(s: *Session) Error!void {
         const names = try w.open(u16);
         try w.int(u8, 0);
         try w.vec(u16, s.options.server_name);
-        w.close(u16, names);
-        w.close(u16, value);
+        try w.close(u16, names);
+        try w.close(u16, value);
     }
     if (old_versions) {
         try w.int(u16, ext.extended_master_secret);
@@ -95,8 +95,8 @@ fn writeHello(s: *Session) Error!void {
         const value = try w.open(u16);
         const groups = try w.open(u16);
         for (c.groups) |g| if (g.isEc() or c.max_version == tls13) try w.int(u16, @backingInt(g));
-        w.close(u16, groups);
-        w.close(u16, value);
+        try w.close(u16, groups);
+        try w.close(u16, value);
     }
     if (old_versions) {
         try w.int(u16, ext.ec_point_formats);
@@ -110,7 +110,7 @@ fn writeHello(s: *Session) Error!void {
         try w.int(u16, ext.alpn);
         const value = try w.open(u16);
         try w.vec(u16, s.options.alpn);
-        w.close(u16, value);
+        try w.close(u16, value);
     }
     if (s.options.request_ocsp) {
         try w.int(u16, ext.status_request);
@@ -121,8 +121,8 @@ fn writeHello(s: *Session) Error!void {
         const value = try w.open(u16);
         const schemes = try w.open(u16);
         for (c.sigalgs) |x| try w.int(u16, x);
-        w.close(u16, schemes);
-        w.close(u16, value);
+        try w.close(u16, schemes);
+        try w.close(u16, value);
     }
     if (c.max_version == tls13) {
         try w.int(u16, ext.key_share);
@@ -133,8 +133,8 @@ fn writeHello(s: *Session) Error!void {
             try w.int(u16, @backingInt(share.group));
             try w.vec(u16, share.share(&buf));
         };
-        w.close(u16, shares);
-        w.close(u16, value);
+        try w.close(u16, shares);
+        try w.close(u16, value);
         try w.int(u16, ext.psk_key_exchange_modes);
         try w.vec(u16, &.{ 1, 1 });
         try w.int(u16, ext.supported_versions);
@@ -142,13 +142,13 @@ fn writeHello(s: *Session) Error!void {
         const numbers = try w.open(u8);
         var v = c.max_version;
         while (v >= c.min_version) : (v -= 1) try w.int(u16, v);
-        w.close(u8, numbers);
-        w.close(u16, versions);
+        try w.close(u8, numbers);
+        try w.close(u16, versions);
         if (h.cookie.len > 0) {
             try w.int(u16, ext.cookie);
             const cookie = try w.open(u16);
             try w.vec(u16, h.cookie);
-            w.close(u16, cookie);
+            try w.close(u16, cookie);
         }
     }
     if (h.offered) |*o| if (o.version == tls13) {
@@ -159,21 +159,21 @@ fn writeHello(s: *Session) Error!void {
         try w.vec(u16, o.ticket);
         const age: u64 = @intCast(@max(0, context.now() - o.created) * 1000);
         try w.int(u32, @as(u32, @truncate(age)) +% o.age_add);
-        w.close(u16, identities);
+        try w.close(u16, identities);
         const before = w.list.items.len;
         try w.int(u16, @intCast(1 + hash.len()));
         try w.int(u8, @intCast(hash.len()));
-        try w.list.appendNTimes(w.gpa, 0, hash.len());
-        w.close(u16, value);
-        w.close(u16, extensions);
-        w.close(u24, at);
+        try w.bytes(kdf.Secret.zeroes(hash).slice());
+        try w.close(u16, value);
+        try w.close(u16, extensions);
+        try w.close(u24, at);
         // The binder covers every length, and so comes last.
         const mac = binder(hash, o.secret.slice(), s.transcript.items, w.list.items[at - 4 .. before]);
         @memcpy(w.list.items[before + 3 ..], mac.slice());
         try s.finish(at);
         return s.flushFlight();
     };
-    w.close(u16, extensions);
+    try w.close(u16, extensions);
     try s.finish(at);
     try s.flushFlight();
 }
@@ -611,6 +611,8 @@ fn finish13(s: *Session) Error!void {
     try s.finishHandshake();
 }
 
+const max_ticket = 0x8000;
+
 /// A NewSessionTicket of TLS 1.3.
 pub fn onTicket13(s: *Session, r: *wire.Reader) Error!void {
     const hash = s.suite.?.hash;
@@ -621,7 +623,8 @@ pub fn onTicket13(s: *Session, r: *wire.Reader) Error!void {
     _ = try hello.Extensions.init(try r.vec(u16));
     try r.end();
     if (ticket.len == 0) return error.DECODE_ERROR;
-    if (lifetime == 0 or !s.context.tickets) return;
+    // One that is too long to come back in a ClientHello is of no use.
+    if (lifetime == 0 or !s.context.tickets or ticket.len > max_ticket) return;
     var secret: kdf.Secret = .zeroes(hash);
     kdf.expandLabel(hash, &s.resumption, "resumption", nonce, secret.buf[0..secret.len]);
     const chain: saved.Chain = try .init(s.gpa, s.peer_chain.items);

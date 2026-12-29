@@ -573,8 +573,8 @@ pub const Session = struct {
         return s.flight.open(u24);
     }
 
-    pub fn finish(s: *Session, at: usize) Allocator.Error!void {
-        s.flight.close(u24, at);
+    pub fn finish(s: *Session, at: usize) wire.Writer.Error!void {
+        try s.flight.close(u24, at);
         try s.note(s.flight.list.items[at - 4 ..]);
     }
 
@@ -688,7 +688,7 @@ pub const Session = struct {
             try s.flight.vec(u24, cert.der);
             if (tls13) try s.flight.int(u16, 0);
         };
-        s.flight.close(u24, list);
+        try s.flight.close(u24, list);
         try s.finish(at);
     }
 
@@ -1043,7 +1043,7 @@ fn alertOf(err: Error, version: u16) ?u8 {
         error.BAD_SIGNATURE, error.DIGEST_CHECK_FAILED => 51,
         error.UNSUPPORTED_PROTOCOL, error.WRONG_VERSION_NUMBER, error.NO_SUPPORTED_VERSIONS_ENABLED => 70,
         error.UNSUPPORTED_ALGORITHM => 43,
-        error.OutOfMemory, error.PRIVATE_KEY_OPERATION_FAILED => 80,
+        error.OutOfMemory, error.PRIVATE_KEY_OPERATION_FAILED, error.MESSAGE_TOO_LONG => 80,
         error.INAPPROPRIATE_FALLBACK => 86,
         error.NO_RENEGOTIATION => 100,
         error.MISSING_KEY_SHARE, error.MISSING_EXTENSION => 109,
