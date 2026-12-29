@@ -23,6 +23,11 @@ pub const output_buffer_len = @import("cipher.zig").max_encrypted_record_len; //
 
 pub const Connection = @import("connection.zig").Connection;
 
+/// Connections that do no input or output of their own: ciphertext goes in and
+/// comes out of memory, so an event loop can drive any number of them. With
+/// contexts (keys, authorities, SNI, tickets) that they share.
+pub const session = @import("session.zig");
+
 /// P-256 ECDSA (CertificateVerify hot path, bench micro-benchmarks).
 pub const ecdsa_p256 = @import("crypto/ecdsa_p256.zig");
 
@@ -869,6 +874,7 @@ test {
     _ = @import("crypto/x25519_base.zig");
     _ = @import("crypto/ecdsa_p256.zig");
     _ = @import("rsa/rsa.zig");
+    _ = @import("session.zig");
     _ = @import("rsa/der.zig");
     _ = @import("cbc/main.zig");
     _ = @import("ocsp.zig");
