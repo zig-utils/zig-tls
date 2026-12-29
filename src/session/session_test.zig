@@ -206,6 +206,126 @@ test "resumption" {
     }
 }
 
+test "sessions of servers with one ticket key" {
+    var files: Files = .{};
+    defer files.arena.deinit();
+    const key: [96]u8 = @splat('a');
+    for ([_]u16{ suites.tls12, suites.tls13 }) |version| {
+        var servers: [3]*Context = undefined;
+        // Two that share a key, and one that made up its own.
+        for (&servers, [_]?[]const u8{ &key, &key, null }) |*server, ticket_key| {
+            server.* = try files.make(rsa_kind.key, rsa_kind.cert, null, .{ .max_version = version, .ticket_key = ticket_key });
+        }
+        defer for (servers) |server| server.unref();
+        const client = try files.make(null, null, "ca1-cert.pem", .{});
+        defer client.unref();
+        var p: Pair = try .init(client, .{}, servers[0], .{});
+        defer p.deinit();
+        p.run();
+        try p.expectConnected();
+        try p.server.write("x");
+        p.run();
+        for (servers, [_]bool{ true, true, false }) |server, resumed| {
+            var q: Pair = try .init(client, .{ .session = p.client.current.? }, server, .{});
+            defer q.deinit();
+            q.run();
+            try q.expectConnected();
+            try t.expectEqual(resumed, q.client.resumed);
+            try q.exchange();
+        }
+    }
+    for ([_][]const u8{ "", "00", &@as([96]u8, @splat('g')) }) |wrong| {
+        try t.expectError(error.InvalidTicketKey, files.make(null, null, null, .{ .ticket_key = wrong }));
+    }
+}
+
+test "a ticket that is gone after a retry" {
+    var files: Files = .{};
+    defer files.arena.deinit();
+    // The listener has no certificate of its own, but one for each name.
+    const listener = try files.make(null, null, null, .{ .groups = "P-384" });
+    defer listener.unref();
+    const identities = try files.make(rsa_kind.key, rsa_kind.cert, null, .{});
+    defer identities.unref();
+    const named = try listener.withIdentities(identities);
+    defer named.unref();
+    // A session of the one is none of the other.
+    try t.expect(!std.mem.eql(u8, &listener.id, &named.id));
+    const client = try files.make(null, null, "ca1-cert.pem", .{ .groups = "X25519:P-384" });
+    defer client.unref();
+    var p: Pair = try .init(client, .{ .server_name = "a" }, listener, .{ .ask_sni = true });
+    defer p.deinit();
+    p.run();
+    p.server.resolveSni(named);
+    p.run();
+    try p.expectConnected();
+    try p.server.write("x");
+    p.run();
+    // Now without a name, and in the second hello without the ticket.
+    named.id = listener.id;
+    var q: Pair = try .init(client, .{ .session = p.client.current.? }, listener, .{});
+    defer q.deinit();
+    q.client.start();
+    q.server.start();
+    _ = q.move(q.client, q.server);
+    q.client.h.?.offered = null;
+    q.run();
+    try expectFailure(q.server, "NO_CERTIFICATE_SET");
+}
+
+test "authorities of a copy are its own" {
+    var files: Files = .{};
+    defer files.arena.deinit();
+    const first = try files.make(null, null, "ca1-cert.pem", .{});
+    defer first.unref();
+    const identities = try files.make(rsa_kind.key, rsa_kind.cert, null, .{});
+    defer identities.unref();
+    const copy = try first.withIdentities(identities);
+    defer copy.unref();
+    const before = first.store.certificates.items.len;
+    try copy.addAuthority(try files.get("ca2-cert.pem"));
+    try t.expectEqual(before, first.store.certificates.items.len);
+    try t.expectEqual(before + 1, copy.store.certificates.items.len);
+    try first.addAuthority(try files.get("ca3-cert.pem"));
+    try t.expectEqual(before + 1, copy.store.certificates.items.len);
+}
+
+test "versions that are off end the range" {
+    var files: Files = .{};
+    defer files.arena.deinit();
+    const off10, const off11, const off12, const off13 = .{ 0x04000000, 0x10000000, 0x08000000, 0x20000000 };
+    for ([_]struct { u64, u16, u16 }{
+        .{ off11, suites.tls10, suites.tls10 },
+        .{ off10, suites.tls11, suites.tls13 },
+        .{ off10 | off12, suites.tls11, suites.tls11 },
+        .{ off13, suites.tls10, suites.tls12 },
+        .{ off10 | off11 | off12, suites.tls13, suites.tls13 },
+    }) |case| {
+        const c = try files.make(null, null, null, .{ .min_version = suites.tls10, .max_version = suites.tls13, .secure_options = case[0] });
+        defer c.unref();
+        try t.expectEqual(case[1], c.min_version);
+        try t.expectEqual(case[2], c.max_version);
+    }
+}
+
+test "what TLS 1.0 writes starts with a record of one byte" {
+    var files: Files = .{};
+    defer files.arena.deinit();
+    const server = try files.make(rsa_kind.key, rsa_kind.cert, null, .{ .min_version = suites.tls10, .max_version = suites.tls10 });
+    defer server.unref();
+    const client = try files.make(null, null, "ca1-cert.pem", .{ .min_version = suites.tls10, .max_version = suites.tls10 });
+    defer client.unref();
+    var p: Pair = try .init(client, .{}, server, .{});
+    defer p.deinit();
+    p.run();
+    try p.expectConnected();
+    try p.client.write("secret");
+    // Six bytes with their MAC and padding would take one record of 32, and here there are two.
+    try t.expectEqual(2 * (5 + 32), p.client.out.slice().len);
+    p.run();
+    try t.expectEqualStrings("secret", p.server.plain.slice());
+}
+
 test "refusals" {
     var files: Files = .{};
     defer files.arena.deinit();
@@ -228,7 +348,7 @@ test "refusals" {
         .{ client, .{}, server, .{ .request_cert = true, .require_cert = true }, "TLSV1_ALERT_CERTIFICATE_REQUIRED", "PEER_DID_NOT_RETURN_A_CERTIFICATE" },
         .{ new_client, .{}, old_server, .{}, "TLSV1_ALERT_PROTOCOL_VERSION", "UNSUPPORTED_PROTOCOL" },
         .{ cbc_client, .{}, server, .{}, "SSLV3_ALERT_HANDSHAKE_FAILURE", "NO_SHARED_CIPHER" },
-        .{ client, .{}, bare, .{}, "SSLV3_ALERT_HANDSHAKE_FAILURE", "NO_CERTIFICATE_SET" },
+        .{ client, .{}, bare, .{}, "TLSV1_ALERT_INTERNAL_ERROR", "NO_CERTIFICATE_SET" },
     }) |case| {
         var p: Pair = try .init(case[0], case[1], case[2], case[3]);
         defer p.deinit();
@@ -250,6 +370,25 @@ test "refusals" {
         try expectFailure(s, case[1]);
         try t.expectEqual(case[2], s.out.slice().len);
     }
+}
+
+test "a peer that goes on while the owner makes up its mind" {
+    var files: Files = .{};
+    defer files.arena.deinit();
+    const server = try files.make(rsa_kind.key, rsa_kind.cert, null, .{});
+    defer server.unref();
+    const client = try files.make(null, null, "ca1-cert.pem", .{});
+    defer client.unref();
+    var p: Pair = try .init(client, .{ .server_name = "a" }, server, .{ .ask_sni = true });
+    defer p.deinit();
+    p.run();
+    try t.expectEqual(session.Wait.sni, p.server.wait);
+    const more = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(more);
+    p.server.feed(more);
+    try t.expect(p.server.failure == null);
+    p.server.feed("x");
+    try expectFailure(p.server, "EXCESS_HANDSHAKE_DATA");
 }
 
 test "tampering and waiting" {

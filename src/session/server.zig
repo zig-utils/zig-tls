@@ -78,6 +78,8 @@ pub fn onMessage(s: *Session, message: []const u8) Error!void {
             const group = h.group.?;
             try choose13(s, &m);
             if (s.suite.? != suite) return error.WRONG_CIPHER_RETURNED;
+            // The ticket that made up for it may be gone.
+            if (h.identity == null and !s.resumed) return error.NO_CERTIFICATE_SET;
             const share = try findShare(&m, group) orelse return error.WRONG_CURVE;
             h.group = group;
             try sendFlight13(s, &m, share);
@@ -297,7 +299,9 @@ fn choosePsk(s: *Session, m: *const hello.Client, value_: wire.Reader) Error!voi
 fn openTicket(s: *Session, ticket: []const u8) Error!?Saved {
     const h = s.h.?;
     if (!s.context.tickets) return null;
-    const bytes = try saved.unseal(s.gpa, &s.listener.ticket_key, ticket) orelse return null;
+    const all = s.listener.ticket_keys.at(context.now());
+    const bytes = try saved.unseal(s.gpa, &all.current, ticket) orelse
+        try saved.unseal(s.gpa, &(all.previous orelse return null), ticket) orelse return null;
     std.crypto.secureZero(u8, h.offered_bytes);
     s.gpa.free(h.offered_bytes);
     h.offered_bytes = bytes;
@@ -458,7 +462,7 @@ pub fn sendTickets13(s: *Session) Error!void {
         kdf.expandLabel(hash, &s.resumption, "resumption", &nonce, secret.buf[0..secret.len]);
         var state = s.describe(secret, chain);
         state.timeout = @min(state.timeout, 7 * 86400);
-        const ticket = try saved.seal(s.gpa, &s.listener.ticket_key, &state) orelse return;
+        const ticket = try saved.seal(s.gpa, &s.listener.ticket_keys.at(context.now()).current, &state) orelse return;
         defer s.gpa.free(ticket);
         const w = &s.flight;
         const at = try s.begin(4);
@@ -643,7 +647,7 @@ fn sendTicket12(s: *Session) Error!void {
     const chain: saved.Chain = try .init(s.gpa, s.peer_chain.items);
     defer chain.deinit(s.gpa);
     const state = s.describe(s.master, chain);
-    const ticket = try saved.seal(s.gpa, &s.listener.ticket_key, &state);
+    const ticket = try saved.seal(s.gpa, &s.listener.ticket_keys.at(context.now()).current, &state);
     defer if (ticket) |t| s.gpa.free(t);
     const at = try s.begin(4);
     try s.flight.int(u32, if (ticket == null) 0 else state.timeout);

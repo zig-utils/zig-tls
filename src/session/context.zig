@@ -47,6 +47,9 @@ pub const Options = struct {
     allow_partial_trust_chain: bool = false,
     request_cert: bool = false,
     reject_unauthorized: bool = true,
+    /// 48 bytes in hex. Servers with the same key resume each other's sessions;
+    /// without one, a context makes up its own.
+    ticket_key: ?[]const u8 = null,
 };
 
 pub const Error = keys.PrivateKey.LoadError || error{
@@ -60,6 +63,7 @@ pub const Error = keys.PrivateKey.LoadError || error{
     InvalidCa,
     InvalidCrl,
     InvalidGroups,
+    InvalidTicketKey,
 };
 
 /// Numbers of the TLS SignatureScheme registry.
@@ -72,6 +76,54 @@ const default_groups = [_]kx.Group{ .x25519_mlkem768, .x25519, .secp256r1, .secp
 
 const op_no_ticket = 0x4000;
 const op_cipher_server_preference = 0x400000;
+
+/// What the tickets of a server are sealed with. A key that it made up itself is replaced every two days and forgotten
+/// two days later, so that whoever finds it out reads no connection from before.
+pub const TicketKeys = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    current: [48]u8 = undefined,
+    previous: [48]u8 = undefined,
+    since: i64 = 0,
+    is_given: bool = false,
+
+    const period = 2 * 86400;
+
+    /// The key to seal with, and the one that may have sealed what is still around.
+    pub fn at(k: *TicketKeys, time: i64) struct { current: [48]u8, previous: ?[48]u8 } {
+        while (!k.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer k.mutex.unlock();
+        if (k.is_given) return .{ .current = k.current, .previous = null };
+        const age = time -| k.since;
+        if (age >= period) {
+            if (age < 2 * period) k.previous = k.current else random.fill(&k.previous);
+            random.fill(&k.current);
+            k.since = time;
+        }
+        return .{ .current = k.current, .previous = k.previous };
+    }
+
+    fn wipe(k: *TicketKeys) void {
+        std.crypto.secureZero(u8, &k.current);
+        std.crypto.secureZero(u8, &k.previous);
+    }
+};
+
+test "keys that a server made up are replaced" {
+    const t = std.testing;
+    var ticket_keys: TicketKeys = .{ .since = 0, .current = @splat(1), .previous = @splat(0) };
+    const day = 86400;
+    try t.expectEqual(@as([48]u8, @splat(1)), ticket_keys.at(day).current);
+    const second = ticket_keys.at(2 * day);
+    try t.expectEqual(@as([48]u8, @splat(1)), second.previous.?);
+    try t.expect(!std.mem.eql(u8, &second.current, &second.previous.?));
+    try t.expectEqual(second.current, ticket_keys.at(3 * day).current);
+    // Nobody came for so long that both are too old.
+    const last = ticket_keys.at(9 * day);
+    try t.expect(!std.mem.eql(u8, &last.previous.?, &second.current));
+    ticket_keys = .{ .current = @splat(2), .is_given = true };
+    try t.expectEqual(@as([48]u8, @splat(2)), ticket_keys.at(100 * day).current);
+    try t.expectEqual(null, ticket_keys.at(100 * day).previous);
+}
 
 pub const Context = struct {
     refs: std.atomic.Value(u32) = .init(1),
@@ -96,7 +148,7 @@ pub const Context = struct {
     reject_unauthorized: bool,
     /// Sessions resume only under a context made from the same options.
     id: [32]u8,
-    ticket_key: [48]u8,
+    ticket_keys: TicketKeys,
 
     pub fn create(gpa: Allocator, options: Options, default_store: *verify.Store) Error!*Context {
         const c = try gpa.create(Context);
@@ -111,10 +163,18 @@ pub const Context = struct {
             .request_cert = options.request_cert,
             .reject_unauthorized = options.reject_unauthorized,
             .id = digestOf(options),
-            .ticket_key = undefined,
+            .ticket_keys = .{},
         };
         errdefer c.unref();
-        random.fill(&c.ticket_key);
+        if (options.ticket_key) |hex| {
+            if (hex.len != 2 * c.ticket_keys.current.len) return error.InvalidTicketKey;
+            _ = std.fmt.hexToBytes(&c.ticket_keys.current, hex) catch return error.InvalidTicketKey;
+            c.ticket_keys.is_given = true;
+        } else {
+            random.fill(&c.ticket_keys.current);
+            random.fill(&c.ticket_keys.previous);
+            c.ticket_keys.since = now();
+        }
         c.limitVersions(options.secure_options);
 
         // The order of the checks is the order in which Bun reports them.
@@ -180,7 +240,7 @@ pub const Context = struct {
         c.ca_names.deinit(gpa);
         if (c.sigalgs.ptr != &default_sigalgs) gpa.free(c.sigalgs);
         if (c.groups.ptr != &default_groups) gpa.free(c.groups);
-        std.crypto.secureZero(u8, &c.ticket_key);
+        c.ticket_keys.wipe();
         gpa.destroy(c);
     }
 
@@ -195,10 +255,7 @@ pub const Context = struct {
 
     /// `addCACert` of a context that nobody else shares yet.
     pub fn addAuthority(c: *Context, text: []const u8) Error!void {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(&c.id);
-        h.update(text);
-        h.final(&c.id);
+        c.id = mixed(&c.id, text);
         try c.addAuthorities(try c.ownStore(true), text);
     }
 
@@ -211,6 +268,10 @@ pub const Context = struct {
         copy.identities = .empty;
         copy.ca_names = .empty;
         _ = copy.store.ref();
+        // Whoever adds an authority from here on does so to a store of its own.
+        c.own_store = false;
+        copy.own_store = false;
+        copy.id = mixed(&c.id, &from.id);
         copy.sigalgs = &default_sigalgs;
         copy.groups = &default_groups;
         errdefer copy.unref();
@@ -231,14 +292,18 @@ pub const Context = struct {
 
     fn limitVersions(c: *Context, options: u64) void {
         // SSL_OP_NO_TLSv1, _1, _2 and _3.
-        const off = [_]struct { u64, u16 }{ .{ 0x04000000, suites.tls10 }, .{ 0x10000000, suites.tls11 }, .{ 0x08000000, suites.tls12 }, .{ 0x20000000, suites.tls13 } };
-        for (off) |o| if (options & o[0] != 0 and c.min_version == o[1]) {
-            c.min_version += 1;
-        };
-        var i = off.len;
-        while (i > 0) {
-            i -= 1;
-            if (options & off[i][0] != 0 and c.max_version == off[i][1]) c.max_version -= 1;
+        const versions = [_]struct { u64, u16 }{ .{ 0x04000000, suites.tls10 }, .{ 0x10000000, suites.tls11 }, .{ 0x08000000, suites.tls12 }, .{ 0x20000000, suites.tls13 } };
+        // A range has no holes: it ends before the first version that is off.
+        var found = false;
+        for (versions) |v| {
+            const bit, const version = v;
+            if (version < c.min_version or version > c.max_version) continue;
+            if (options & bit == 0) {
+                found = true;
+            } else if (found) {
+                c.max_version = version - 1;
+                return;
+            } else c.min_version = version + 1;
         }
     }
 
@@ -461,6 +526,13 @@ pub fn schemeFits(scheme: Scheme, key: x509.KeyType, version: u16) bool {
 
 pub fn isEc(key: x509.KeyType) bool {
     return key == .p256 or key == .p384 or key == .p521;
+}
+
+fn mixed(id: *const [32]u8, more: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(id);
+    h.update(more);
+    return h.finalResult();
 }
 
 fn digestOf(options: Options) [32]u8 {

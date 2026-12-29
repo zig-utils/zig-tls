@@ -228,9 +228,10 @@ pub const Session = struct {
         inline for (.{ &s.in, &s.messages, &s.out, &s.plain, &s.keylog }) |q| q.deinit(gpa);
         s.flight.deinit();
         s.transcript.deinit(gpa);
-        inline for (.{ s.options.server_name, s.options.alpn, s.options.session, s.alpn, s.server_name, s.ocsp_response }) |b| gpa.free(b);
+        inline for (.{ s.options.server_name, s.options.alpn, s.alpn, s.server_name, s.ocsp_response }) |b| gpa.free(b);
         gpa.free(s.peer_sigalgs);
-        if (s.current) |c| gpa.free(c);
+        if (s.current) |c| wipe(gpa, c);
+        wipe(gpa, s.options.session);
         s.clearChains();
         s.peer_chain.deinit(gpa);
         s.verified_chain.deinit(gpa);
@@ -259,6 +260,8 @@ pub const Session = struct {
 
     pub fn feed(s: *Session, bytes: []const u8) void {
         if (s.dead()) return;
+        // Nobody reads while the owner makes up its mind, and a peer has little to say before it hears from us.
+        if (s.wait != .none and s.in.slice().len + bytes.len > max_waiting) return s.fail(error.EXCESS_HANDSHAKE_DATA);
         s.in.append(s.gpa, bytes) catch |err| return s.fail(err);
         s.guard(s.pump());
     }
@@ -278,8 +281,12 @@ pub const Session = struct {
         if (!s.connected()) return error.NotConnected;
         s.sendTickets() catch return error.OutOfMemory;
         var rest = bytes;
+        // TLS 1.0 starts a record with an IV that everybody saw. Behind a record with one byte and its MAC, whoever
+        // chooses what is written cannot choose what is encrypted with it (BEAST).
+        var is_first = s.version == suites.tls10;
         while (rest.len > 0) {
-            const n = @min(rest.len, s.options.max_fragment);
+            const n = if (is_first) 1 else @min(rest.len, s.options.max_fragment);
+            is_first = false;
             // Well below what the ciphers stand under one key (RFC 8446, 5.5).
             if (s.version == suites.tls13 and s.write_keys.?.sequence >= 1 << 23) try s.updateKeys(false);
             try s.seal(23, rest[0..n]);
@@ -946,7 +953,7 @@ pub const Session = struct {
     /// Makes `session` the one that `getSession()` gives.
     pub fn remember(s: *Session, session: *const saved.Saved, resumable: bool) Allocator.Error!void {
         const bytes = try session.write(s.gpa);
-        if (s.current) |old| s.gpa.free(old);
+        if (s.current) |old| wipe(s.gpa, old);
         s.current = bytes;
         if (resumable) s.session_count += 1;
     }
@@ -1030,6 +1037,14 @@ pub const Session = struct {
     }
 };
 
+const max_waiting = 1 << 20;
+
+/// Sessions hold the secret with which they are resumed.
+fn wipe(gpa: Allocator, session: []const u8) void {
+    std.crypto.secureZero(u8, @constCast(session));
+    gpa.free(session);
+}
+
 /// The alert that goes with an error of ours; null when the peer cannot read one.
 fn alertOf(err: Error, version: u16) ?u8 {
     return switch (err) {
@@ -1037,13 +1052,13 @@ fn alertOf(err: Error, version: u16) ?u8 {
         error.UNEXPECTED_MESSAGE, error.UNEXPECTED_RECORD, error.APP_DATA_IN_HANDSHAKE, error.EXCESS_HANDSHAKE_DATA, error.INVALID_OUTER_RECORD_TYPE, error.TOO_MANY_EMPTY_FRAGMENTS, error.TOO_MANY_WARNING_ALERTS, error.TOO_MANY_KEY_UPDATES, error.TOO_MUCH_SKIPPED_EARLY_DATA => 10,
         error.DECRYPTION_FAILED_OR_BAD_RECORD_MAC => 20,
         error.ENCRYPTED_LENGTH_TOO_LONG => 22,
-        error.NO_SHARED_CIPHER, error.NO_SHARED_GROUP, error.NO_COMMON_SIGNATURE_ALGORITHMS, error.NO_CERTIFICATE_SET, error.CONNECTION_REJECTED, error.RESUMED_EMS_SESSION_WITHOUT_EMS_EXTENSION, error.RENEGOTIATION_MISMATCH => 40,
+        error.NO_SHARED_CIPHER, error.NO_SHARED_GROUP, error.NO_COMMON_SIGNATURE_ALGORITHMS, error.CONNECTION_REJECTED, error.RESUMED_EMS_SESSION_WITHOUT_EMS_EXTENSION, error.RENEGOTIATION_MISMATCH => 40,
         error.PEER_DID_NOT_RETURN_A_CERTIFICATE => if (version == suites.tls13) 116 else 40,
         error.CANNOT_PARSE_LEAF_CERT, error.DECODE_ERROR, error.BAD_PACKET_LENGTH, error.BAD_ALERT, error.ERROR_PARSING_EXTENSION, error.BAD_HELLO_REQUEST => 50,
         error.BAD_SIGNATURE, error.DIGEST_CHECK_FAILED => 51,
         error.UNSUPPORTED_PROTOCOL, error.WRONG_VERSION_NUMBER, error.NO_SUPPORTED_VERSIONS_ENABLED => 70,
         error.UNSUPPORTED_ALGORITHM => 43,
-        error.OutOfMemory, error.PRIVATE_KEY_OPERATION_FAILED, error.MESSAGE_TOO_LONG => 80,
+        error.OutOfMemory, error.PRIVATE_KEY_OPERATION_FAILED, error.NO_CERTIFICATE_SET, error.MESSAGE_TOO_LONG => 80,
         error.INAPPROPRIATE_FALLBACK => 86,
         error.NO_RENEGOTIATION => 100,
         error.MISSING_KEY_SHARE, error.MISSING_EXTENSION => 109,
