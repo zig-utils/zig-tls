@@ -97,6 +97,24 @@ fn checkAt(now: i64, leaf: []const u8, chain: []const []const u8, roots: []const
     return result.code;
 }
 
+test "name constraints" {
+    const root = "constrained-root.pem";
+    // The authority may only speak for allowed.example, also where a certificate has its host in the common name.
+    for ([_]struct { []const u8, verify.Purpose, verify.Code }{
+        .{ "constrained-allowed.pem", .server, .ok },
+        .{ "constrained-person.pem", .server, .ok },
+        .{ "constrained-refused.pem", .server, .permitted_violation },
+        .{ "constrained-common-name.pem", .server, .name_constraints_without_sans },
+        .{ "constrained-common-name.pem", .client, .name_constraints_without_sans },
+    }) |case| {
+        const code = try checkAt(1_800_000_000, case[0], &.{"constrained-ca.pem"}, &.{root}, case[1]);
+        try std.testing.expectEqual(case[2], code);
+    }
+    // What nobody vouches for is not looked at any further.
+    const code = try checkAt(1_800_000_000, "constrained-refused.pem", &.{"constrained-ca.pem"}, &.{}, .server);
+    try std.testing.expect(code != .ok and code != .permitted_violation);
+}
+
 test "chains" {
     const e = std.testing.expectEqual;
     try e(.ok, try check("agent1-cert.pem", &.{}, &.{"ca1-cert.pem"}, .server));

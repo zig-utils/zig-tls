@@ -45,6 +45,7 @@ pub const Code = enum(u8) {
     unsupported_constraint_type = 51,
     unsupported_constraint_syntax = 52,
     hostname_mismatch = 62,
+    name_constraints_without_sans = 64,
 
     /// The code Bun reports: the names it does not list are UNSPECIFIED.
     pub fn name(code: Code) []const u8 {
@@ -111,6 +112,7 @@ pub const Code = enum(u8) {
             .unsupported_constraint_type => "unsupported name constraint type",
             .unsupported_constraint_syntax => "unsupported or invalid name constraint syntax",
             .hostname_mismatch => "Hostname/IP does not match certificate's altnames",
+            .name_constraints_without_sans => "Issuer has name constraints but leaf has no SANs",
         };
     }
 };
@@ -218,7 +220,11 @@ pub fn verify(gpa: Allocator, leaf: *Certificate, options: Options) Allocator.Er
     v.checkExtensions();
     if (options.store.check_revocation) v.checkRevocation();
     v.checkSignatures();
-    v.checkNameConstraints();
+    // Of a chain that nobody vouches for it says nothing, and its length is up to a stranger.
+    switch (v.code) {
+        .ok, .cert_has_expired, .cert_not_yet_valid => v.checkNameConstraints(),
+        else => {},
+    }
     v.checkBlocked();
     return .{ .code = v.code, .chain = v.chain };
 }
@@ -394,6 +400,14 @@ const Verifier = struct {
 
     fn checkNameConstraints(v: *Verifier) void {
         const items = v.chain.items;
+        const constrained = for (items[1..]) |ca| {
+            if (ca.name_constraints != null) break true;
+        } else false;
+        if (constrained and namesHostBySubject(items[0], v.options.purpose)) {
+            v.code = .name_constraints_without_sans;
+            return;
+        }
+        var budget: usize = max_name_checks;
         var i = items.len;
         while (i > 0) {
             i -= 1;
@@ -401,7 +415,8 @@ const Verifier = struct {
             if (i > 0 and items[i].selfIssued()) continue;
             for (items[i + 1 ..]) |ca| {
                 const constraints = ca.name_constraints orelse continue;
-                if (checkNames(items[i], constraints) catch .unsupported_constraint_syntax) |code| v.code = code;
+                if (checkNames(items[i], constraints, &budget) catch .unsupported_constraint_syntax) |code| v.code = code;
+                if (budget == 0) return;
             }
         }
     }
@@ -417,26 +432,65 @@ const Verifier = struct {
     }
 };
 
-fn checkNames(c: *const Certificate, constraints: []const u8) der.Error!?Code {
+/// How many names are held against how many constraints, for a whole chain.
+const max_name_checks = 1 << 20;
+
+/// Whether a host can be recognized by the common name, which no constraint covers. It is, when there is no name of a
+/// host or address in the subject alternative names.
+fn namesHostBySubject(leaf: *const Certificate, purpose: Purpose) bool {
+    var names = leaf.altNames();
+    while (names.next() catch return true) |name| switch (name.type) {
+        .dns, .ip, .uri => return false,
+        else => {},
+    };
+    var parts: x509.NameParts = .init(leaf.subject);
+    while (parts.next() catch return true) |part| {
+        if (!der.oidEql(part.id, "2.5.4.3")) continue;
+        // UTF8String, PrintableString, TeletexString and IA5String. The others have several bytes for a letter.
+        if (std.mem.indexOfScalar(u8, &.{ 0x0c, 0x13, 0x14, 0x16 }, part.value.tag) == null) return true;
+        const value = part.value.body;
+        const fits = for (value) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "-._*", byte) == null) break false;
+        } else value.len > 0;
+        // The name of a client is rarely one of a host.
+        if (fits and (purpose == .server or std.mem.indexOfScalar(u8, value, '.') != null)) return true;
+    }
+    return false;
+}
+
+fn checkNames(c: *const Certificate, constraints: []const u8, budget: *usize) der.Error!?Code {
     var directory: x509.GeneralName = .{ .type = .directory, .value = c.subject };
     var parts: x509.NameParts = .init(c.subject);
     const has_subject = (try parts.next()) != null;
-    if (has_subject) if (try checkName(directory, constraints)) |code| return code;
+    if (has_subject) if (try checkName(directory, constraints, budget)) |code| return code;
     parts = .init(c.subject);
     while (try parts.next()) |part| {
         if (!der.oidEql(part.id, "1.2.840.113549.1.9.1")) continue;
-        if (try checkName(.{ .type = .email, .value = part.value.body }, constraints)) |code| return code;
+        if (try checkName(.{ .type = .email, .value = part.value.body }, constraints, budget)) |code| return code;
     }
     var names = c.altNames();
     while (try names.next()) |name| {
         directory = name;
         // The Name of a directoryName keeps its header here.
-        if (try checkName(directory, constraints)) |code| return code;
+        if (try checkName(directory, constraints, budget)) |code| return code;
     }
     return null;
 }
 
-fn checkName(name: x509.GeneralName, constraints: []const u8) der.Error!?Code {
+test "the number of name checks is limited" {
+    const t = std.testing;
+    // Excludes "b" three times.
+    const tree = "\x30\x03\x82\x01b";
+    const constraints = "\xa1\x0f" ++ tree ++ tree ++ tree;
+    const name: x509.GeneralName = .{ .type = .dns, .value = "a" };
+    var budget: usize = 6;
+    try t.expectEqual(null, try checkName(name, constraints, &budget));
+    try t.expectEqual(3, budget);
+    try t.expectEqual(Code.unspecified, try checkName(name, constraints, &budget));
+    try t.expectEqual(0, budget);
+}
+
+fn checkName(name: x509.GeneralName, constraints: []const u8, budget: *usize) der.Error!?Code {
     var r: der.Reader = .{ .bytes = constraints };
     const permitted = try r.optional(0xa0);
     const excluded = try r.optional(0xa1);
@@ -445,6 +499,8 @@ fn checkName(name: x509.GeneralName, constraints: []const u8) der.Error!?Code {
     if (permitted) |list| {
         var trees = list.reader();
         while (!trees.done()) {
+            budget.* -|= 1;
+            if (budget.* == 0) return .unspecified;
             var tree = try trees.sequence();
             const base = try x509.generalName(try tree.any());
             if (base.type != name.type) continue;
@@ -461,6 +517,8 @@ fn checkName(name: x509.GeneralName, constraints: []const u8) der.Error!?Code {
     if (excluded) |list| {
         var trees = list.reader();
         while (!trees.done()) {
+            budget.* -|= 1;
+            if (budget.* == 0) return .unspecified;
             var tree = try trees.sequence();
             const base = try x509.generalName(try tree.any());
             if (base.type != name.type) continue;
